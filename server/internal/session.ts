@@ -52,7 +52,13 @@ import {
   type ToolCallItem,
   type ToolRecord,
 } from "./timeline.js";
-import { DshError, type DshResult, type DshWire, type StreamHandle } from "./wire.js";
+import {
+  DshError,
+  type DshFailure,
+  type DshResult,
+  type DshWire,
+  type StreamHandle,
+} from "./wire.js";
 
 /**
  * One Paseo session backed by one DSH session in the owned `dsh web` host.
@@ -223,6 +229,10 @@ const PERMISSION_SETTING_ID = "permission_preset";
 /** The Paseo settings id for DSH's Agent Teams mode (D-23a, agentTeams/setEnabled). */
 const AGENT_TEAM_SETTING_ID = "agent_team";
 const INTERRUPT_SETTLE_MS = 10_000;
+/** Capped exponential backoff for streams that fail for a non-transient reason. */
+const STREAM_RETRY_BASE_MS = 1_000;
+const STREAM_RETRY_MAX_MS = 30_000;
+const STREAM_RETRY_MAX_ATTEMPTS = 5;
 /**
  * Refusal codes that mean the host genuinely does not know a persisted session.
  * Any other failure of `session/state` (timeout, carrier error, 5xx) is
@@ -575,6 +585,11 @@ export class Session {
    */
   private readonly streamFold = new AssistantStreamFold();
   private assistantStreamWanted = true;
+  /** Consecutive non-transient follow/projection failures and their retry timers. */
+  private followRetryAttempt = 0;
+  private followRetryTimer: NodeJS.Timeout | undefined;
+  private projectionRetryAttempt = 0;
+  private projectionRetryTimer: NodeJS.Timeout | undefined;
 
   constructor(options: SessionOptions) {
     this.options = options;
@@ -1061,6 +1076,7 @@ export class Session {
     this.projections = null;
     this.sawProjectionFrame = false;
     this.lastSubagentTiming = undefined;
+    this.clearStreamRetries();
     this.streamFold.discardLive();
     this.pendingTurns.length = 0;
     this.currentTurn = null;
@@ -1090,6 +1106,7 @@ export class Session {
     this.projections?.cancel();
     this.projections = null;
     this.dropBufferedFollowFrames();
+    this.clearStreamRetries();
     this.options.emit({ type: "session.closed", sessionId: this.options.id });
     this.options.onClosed();
   }
@@ -1102,6 +1119,7 @@ export class Session {
     this.projections?.cancel();
     this.projections = null;
     this.dropBufferedFollowFrames();
+    this.clearStreamRetries();
     this.options.emit({
       type: "session.runtime_failed",
       sessionId: this.options.id,
@@ -1501,6 +1519,10 @@ export class Session {
   }
 
   private openFollowStream(): void {
+    if (this.followRetryTimer !== undefined) {
+      clearTimeout(this.followRetryTimer);
+      this.followRetryTimer = undefined;
+    }
     // D-01: ask for the process-local assistant presentation frames so text
     // and reasoning render token-by-token. The flag is optional on the wire
     // (SessionFollowRequest.assistantStream?: true); a host that rejects the
@@ -1534,7 +1556,19 @@ export class Session {
         },
         end: () => {
           this.follow = null;
-          if (!this.closed) this.reopenFollow();
+          if (this.closed) return;
+          if (!this.opened) {
+            const waiter = this.snapshotWaiters.shift();
+            waiter?.reject(
+              new DshError("dsh ended the follow stream before its snapshot", "stream-ended"),
+            );
+            return;
+          }
+          this.scheduleFollowRetry({
+            code: "stream-ended",
+            message: "dsh ended the follow stream",
+            details: {},
+          });
         },
         error: (error) => {
           this.follow = null;
@@ -1549,26 +1583,103 @@ export class Session {
           if (!this.opened) {
             const waiter = this.snapshotWaiters.shift();
             waiter?.reject(new DshError(error.message, error.code));
+            return;
           }
           if (this.closed) return;
           if (error.code === "upstream-lost") {
             this.reopenFollow();
             return;
           }
-          this.options.emit({
-            type: "session.notice",
-            sessionId: this.options.id,
-            notice: {
-              id: `follow-${randomUUID()}`,
-              severity: "warning",
-              title: "Lost the DSH session stream",
-              description: error.message,
-            },
-          });
-          this.reopenFollow();
+          this.scheduleFollowRetry(error);
         },
       },
     );
+  }
+
+  /** A frame arrived on the follow stream: it is healthy, reset the failure run. */
+  private noteFollowHealthy(): void {
+    this.followRetryAttempt = 0;
+    if (this.followRetryTimer !== undefined) {
+      clearTimeout(this.followRetryTimer);
+      this.followRetryTimer = undefined;
+    }
+  }
+
+  private clearStreamRetries(): void {
+    this.noteFollowHealthy();
+    this.projectionRetryAttempt = 0;
+    if (this.projectionRetryTimer !== undefined) {
+      clearTimeout(this.projectionRetryTimer);
+      this.projectionRetryTimer = undefined;
+    }
+  }
+
+  private streamRetryDelay(attempt: number): number {
+    return Math.min(
+      STREAM_RETRY_MAX_MS,
+      STREAM_RETRY_BASE_MS * 2 ** (Math.max(1, attempt) - 1),
+    );
+  }
+
+  /**
+   * Reopen a follow stream after a non-transient refusal (unsupported stream,
+   * wrong address, clean close) on capped exponential backoff. Reopening
+   * immediately on a connected mux turned one bad request into a hot loop of
+   * failed opens (finding 12). The warning notice is emitted once per run.
+   */
+  private scheduleFollowRetry(error: DshFailure): void {
+    if (this.closed || this.followRetryTimer !== undefined) return;
+    this.followRetryAttempt += 1;
+    if (this.followRetryAttempt === 1) {
+      this.options.emit({
+        type: "session.notice",
+        sessionId: this.options.id,
+        notice: {
+          id: `follow-${randomUUID()}`,
+          severity: "warning",
+          title: "Lost the DSH session stream",
+          description: error.message,
+        },
+      });
+    }
+    if (this.followRetryAttempt > STREAM_RETRY_MAX_ATTEMPTS) {
+      console.error(
+        `[dsh-web] session ${this.options.id} follow stream failed ${String(STREAM_RETRY_MAX_ATTEMPTS)} retries in a row; giving up (${error.code} ${error.message})`,
+      );
+      return;
+    }
+    this.followRetryTimer = setTimeout(() => {
+      this.followRetryTimer = undefined;
+      if (!this.closed) this.openFollowStream();
+    }, this.streamRetryDelay(this.followRetryAttempt));
+    this.followRetryTimer.unref?.();
+  }
+
+  private scheduleProjectionRetry(error: DshFailure, nativeId: string): void {
+    if (
+      this.closed ||
+      this.nativeId !== nativeId ||
+      this.projectionRetryTimer !== undefined
+    ) {
+      return;
+    }
+    this.projectionRetryAttempt += 1;
+    if (this.projectionRetryAttempt === 1) {
+      console.error(
+        `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
+      );
+    }
+    if (this.projectionRetryAttempt > STREAM_RETRY_MAX_ATTEMPTS) {
+      console.error(
+        `[dsh-web] session ${nativeId} projection stream failed ${String(STREAM_RETRY_MAX_ATTEMPTS)} retries in a row; giving up`,
+      );
+      return;
+    }
+    this.projectionRetryTimer = setTimeout(() => {
+      this.projectionRetryTimer = undefined;
+      if (!this.closed && this.nativeId === nativeId) this.openProjectionStream();
+    }, this.streamRetryDelay(this.projectionRetryAttempt));
+    this.projectionRetryTimer.unref?.();
   }
 
   private reopenFollow(): void {
@@ -1600,12 +1711,22 @@ export class Session {
    */
   private openProjectionStream(): void {
     if (this.nativeId === undefined || this.projections !== null) return;
+    if (this.projectionRetryTimer !== undefined) {
+      clearTimeout(this.projectionRetryTimer);
+      this.projectionRetryTimer = undefined;
+    }
     const nativeId = this.nativeId;
     this.projections = this.options.wire.open(
       "session/observeProjections",
       { request: { sessionId: nativeId } },
       {
         item: (value) => {
+          // Any frame proves the stream is working; reset the failure run.
+          this.projectionRetryAttempt = 0;
+          if (this.projectionRetryTimer !== undefined) {
+            clearTimeout(this.projectionRetryTimer);
+            this.projectionRetryTimer = undefined;
+          }
           if (typeof value !== "object" || value === null) return;
           const frame = value as { type?: unknown; changes?: unknown };
           if (frame.type !== "projection" || !Array.isArray(frame.changes)) return;
@@ -1626,14 +1747,24 @@ export class Session {
         },
         end: () => {
           this.projections = null;
-          if (!this.closed) this.reopenProjections();
+          if (!this.closed) {
+            this.scheduleProjectionRetry(
+              { code: "stream-ended", message: "dsh ended the projection stream", details: {} },
+              nativeId,
+            );
+          }
         },
         error: (error) => {
           this.projections = null;
-          console.error(
-            `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
-          );
-          if (!this.closed) this.reopenProjections();
+          if (this.closed) return;
+          if (error.code === "upstream-lost") {
+            console.error(
+              `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
+            );
+            this.reopenProjections();
+            return;
+          }
+          this.scheduleProjectionRetry(error, nativeId);
         },
       },
     );
@@ -1891,6 +2022,7 @@ export class Session {
         return;
       }
     }
+    this.noteFollowHealthy();
     if (frame.type === "snapshot") {
       const snapshot = value as FollowSnapshot;
       const waiter = this.snapshotWaiters.shift();

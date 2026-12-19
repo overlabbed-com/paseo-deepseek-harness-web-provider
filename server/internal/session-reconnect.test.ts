@@ -560,3 +560,108 @@ describe("Session prompt and interrupt regressions (findings 11, 13)", () => {
     expect(canceled?.turnId).toBe(idA);
   });
 });
+
+describe("Session stream retry backoff (finding 12)", () => {
+  const refusal = {
+    code: "gateway/invalid-input",
+    message: "refused follow",
+    details: {},
+  };
+  const projectionRefusal = {
+    code: "gateway/method-unavailable",
+    message: "no projection stream",
+    details: {},
+  };
+  const streamLostNotices = (events: Emitted[]) =>
+    events.filter(
+      (event) =>
+        event.type === "session.notice" &&
+        (event.notice as { title?: unknown } | undefined)?.title ===
+          "Lost the DSH session stream",
+    );
+
+  it("backs off a persistently refused follow stream and stops after a few tries", async () => {
+    const wire = new ScriptedWire();
+    const { session, events } = sessionWith(wire);
+    await openScripted(wire, session);
+    vi.useFakeTimers();
+
+    wire.stream("session/follow", 0).sink.error(refusal);
+    // No immediate reopen on a connected mux; one warning notice for the run.
+    expect(wire.streamCount("session/follow")).toBe(1);
+    expect(streamLostNotices(events)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(wire.streamCount("session/follow")).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(wire.streamCount("session/follow")).toBe(2);
+
+    // A second failure waits 2s, not 0ms.
+    wire.stream("session/follow", 1).sink.error(refusal);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(wire.streamCount("session/follow")).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(wire.streamCount("session/follow")).toBe(3);
+    expect(streamLostNotices(events)).toHaveLength(1);
+
+    // A healthy frame resets the backoff...
+    wire.stream("session/follow", 2).sink.item({
+      type: "snapshot",
+      projections: { values: {} },
+      records: [],
+    });
+    wire.stream("session/follow", 2).sink.error(refusal);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wire.streamCount("session/follow")).toBe(4);
+
+    // ...and a persistent failure stops after the retry cap instead of spinning.
+    for (let index = 0; index < 8; index += 1) {
+      const last = wire.stream("session/follow", wire.streamCount("session/follow") - 1);
+      last.sink.error(refusal);
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    expect(wire.streamCount("session/follow")).toBe(8);
+    expect(streamLostNotices(events)).toHaveLength(2);
+  });
+
+  it("backs off a refused projection stream instead of spinning", async () => {
+    const wire = new ScriptedWire();
+    const { session } = sessionWith(wire);
+    await openScripted(wire, session);
+    vi.useFakeTimers();
+
+    wire.stream("session/observeProjections", 0).sink.error(projectionRefusal);
+    expect(wire.streamCount("session/observeProjections")).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wire.streamCount("session/observeProjections")).toBe(2);
+
+    wire.stream("session/observeProjections", 1).sink.error(projectionRefusal);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(wire.streamCount("session/observeProjections")).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(wire.streamCount("session/observeProjections")).toBe(3);
+
+    for (let index = 0; index < 6; index += 1) {
+      const last = wire.stream(
+        "session/observeProjections",
+        wire.streamCount("session/observeProjections") - 1,
+      );
+      last.sink.error(projectionRefusal);
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    // Four more backoff retries (4s, 8s, 16s) plus the initial 1s/2s ones,
+    // then the cap stops further reopen attempts.
+    expect(wire.streamCount("session/observeProjections")).toBe(6);
+  });
+
+  it("still reopens immediately after a mux loss (finding 12 positive control)", async () => {
+    const wire = new ScriptedWire();
+    const { session } = sessionWith(wire);
+    await openScripted(wire, session);
+    wire.stream("session/observeProjections", 0).sink.error({
+      code: "upstream-lost",
+      message: "the connection to dsh dropped",
+      details: {},
+    });
+    expect(wire.streamCount("session/observeProjections")).toBe(2);
+  });
+});
