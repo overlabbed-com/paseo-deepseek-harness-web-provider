@@ -1,5 +1,8 @@
-import { describe, expect, it } from "vitest";
-import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { Session } from "./session.js";
 import type { DshResult, DshWire, StreamHandle, StreamSink } from "./wire.js";
 
@@ -95,11 +98,22 @@ class ScriptedWire {
 
 type Emitted = ProviderEvent & { type: string; [key: string]: unknown };
 
-function sessionWith(wire: ScriptedWire) {
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+function sessionWith(wire: ScriptedWire, configOverrides: Partial<ProviderSessionConfig> = {}) {
   const events: Emitted[] = [];
   const session = new Session({
     id: "paseo-1",
-    config: { cwd: "/tmp", env: {}, settings: {}, mcpServers: {}, persist: true },
+    config: {
+      cwd: "/tmp",
+      env: {},
+      settings: {},
+      mcpServers: {},
+      persist: true,
+      ...configOverrides,
+    },
     wire: wire as unknown as DshWire,
     capabilities: [],
     catalog: () => null,
@@ -400,5 +414,149 @@ describe("Session reconnect replay (findings 3-6)", () => {
     await reverting;
     expect(revertError).toBeUndefined();
     expect(wire.calls.some((call) => call.endpoint === "session/fork")).toBe(true);
+  });
+});
+
+describe("Session prompt and interrupt regressions (findings 11, 13)", () => {
+  it("keeps the system prompt and Flowly prefix after a rejected first prompt (finding 11)", async () => {
+    const wire = new ScriptedWire();
+    let attempts = 0;
+    wire.handle("session/prompt", () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return { ok: false, error: { code: "agent-busy", message: "busy", details: {} } };
+      }
+      return { ok: true, value: { accepted: true } };
+    });
+    const dir = mkdtempSync(join(tmpdir(), "dsh-flowly-prefix-"));
+    try {
+      const skillPath = join(dir, "SKILL.md");
+      writeFileSync(skillPath, "# Flowly skill instructions");
+      const { session, events } = sessionWith(wire, {
+        systemPrompt: "STANDING SYSTEM PROMPT",
+        env: {
+          FLOWLY_SKILL: skillPath,
+          FLOWLY_CONTEXT_FILE: join(dir, "context.json"),
+          FLOWLY_CLI: join(dir, "flowly.mjs"),
+        },
+      });
+      await openScripted(wire, session);
+      await session.prompt({
+        clientMessageId: "p1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "first try" }] },
+      });
+      const failed = events.find(
+        (event) => event.type === "session.prompt_result" && event.clientMessageId === "p1",
+      );
+      expect((failed?.result as { type?: string } | undefined)?.type).toBe("failed");
+      await session.prompt({
+        clientMessageId: "p2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "retry" }] },
+      });
+      const accepted = events.find(
+        (event) => event.type === "session.prompt_result" && event.clientMessageId === "p2",
+      );
+      expect((accepted?.result as { type?: string } | undefined)?.type).toBe("turn");
+      await session.prompt({
+        clientMessageId: "p3",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "third" }] },
+      });
+      const sent = wire.calls.filter((call) => call.endpoint === "session/prompt");
+      const texts = sent.map((call) => {
+        const request = (
+          call.args as {
+            request?: { content?: Array<{ type?: string; text?: string }> };
+          }
+        ).request;
+        return (request?.content ?? [])
+          .filter((block) => block.type === "text")
+          .map((block) => block.text ?? "")
+          .join("\n");
+      });
+      expect(texts).toHaveLength(3);
+      expect(texts[0]).toContain("STANDING SYSTEM PROMPT");
+      expect(texts[0]).toContain("# Flowly skill instructions");
+      expect(texts[0]).toContain("first try");
+      // Rejected first prompt: the retry still carries both prefixes.
+      expect(texts[1]).toContain("STANDING SYSTEM PROMPT");
+      expect(texts[1]).toContain("# Flowly skill instructions");
+      expect(texts[1]).toContain("retry");
+      // Accepted prompt consumed them; the next prompt is bare.
+      expect(texts[2]).not.toContain("STANDING SYSTEM PROMPT");
+      expect(texts[2]).not.toContain("# Flowly skill instructions");
+      expect(texts[2]).toContain("third");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never arms the interrupt fallback for the turn that started while cancel was in flight (finding 13)", async () => {
+    const wire = new ScriptedWire();
+    let releaseCancel: (() => void) | undefined;
+    wire.handle(
+      "session/cancel",
+      () =>
+        new Promise<DshResult>((resolve) => {
+          releaseCancel = () => resolve({ ok: true, value: { accepted: true } });
+        }),
+    );
+    const { session, events } = sessionWith(wire);
+    await openScripted(wire, session);
+    const follow = wire.stream("session/follow");
+    const idA = await promptText(session, events, "turn a", "prompt-a");
+    follow.sink.item({
+      type: "event",
+      event: { type: "turn/start", data: { turn: 1 }, seq: 0, time: 1 },
+    });
+    const idB = await promptText(session, events, "turn b", "prompt-b");
+    expect(idB).not.toBe(idA);
+    vi.useFakeTimers();
+    const interrupting = session.interrupt();
+    // The host aborts A and starts B before the cancel RPC replies.
+    follow.sink.item({
+      type: "event",
+      event: { type: "turn/end", data: { turn: 1, reason: { kind: "aborted" } }, seq: 1, time: 2 },
+    });
+    follow.sink.item({
+      type: "event",
+      event: { type: "turn/start", data: { turn: 2 }, seq: 2, time: 3 },
+    });
+    releaseCancel?.();
+    await interrupting;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const canceled = events.filter(
+      (event) => event.type === "session.turn" && event.state === "canceled",
+    );
+    expect(canceled).toHaveLength(1);
+    expect(canceled[0]?.turnId).toBe(idA);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.turn" && event.turnId === idB && event.state === "canceled",
+      ),
+    ).toBe(false);
+  });
+
+  it("still settles the captured turn when the host never closes it (finding 13 positive control)", async () => {
+    const wire = new ScriptedWire();
+    wire.handle("session/cancel", () => ({ ok: true, value: { accepted: true } }));
+    const { session, events } = sessionWith(wire);
+    await openScripted(wire, session);
+    const follow = wire.stream("session/follow");
+    const idA = await promptText(session, events, "turn a", "prompt-a");
+    follow.sink.item({
+      type: "event",
+      event: { type: "turn/start", data: { turn: 1 }, seq: 0, time: 1 },
+    });
+    vi.useFakeTimers();
+    await session.interrupt();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const canceled = events.find(
+      (event) => event.type === "session.turn" && event.state === "canceled",
+    );
+    expect(canceled?.turnId).toBe(idA);
   });
 });

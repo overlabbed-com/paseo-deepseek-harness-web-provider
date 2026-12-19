@@ -60,6 +60,24 @@ export interface JobFollowOutcome {
   text: string;
 }
 
+/** Maximum job-output text kept in memory per job (matches the terminal buffer cap). */
+export const JOB_OUTPUT_TAIL_CHARS = 64 * 1024;
+
+/**
+ * Append one output chunk, keeping only the trailing window. A long-running
+ * noisy job must not grow the provider's memory with its full lifetime output:
+ * the settled card only shows a short preview anyway (audit finding 16).
+ */
+export function appendBoundedTail(
+  current: string,
+  chunk: string,
+  maxChars: number = JOB_OUTPUT_TAIL_CHARS,
+): string {
+  if (chunk.length >= maxChars) return chunk.slice(chunk.length - maxChars);
+  if (current.length + chunk.length <= maxChars) return current + chunk;
+  return (current + chunk).slice(-maxChars);
+}
+
 /**
  * `job/follow` streams one job's retained output from an offset, then its
  * terminal projection once settled. The handle resolves on the first `status`
@@ -72,7 +90,7 @@ export function followJob(
   onFrame?: (frame: { type: string; row?: JobRow; text?: string }) => void,
 ): Promise<JobFollowOutcome> {
   return new Promise((resolve) => {
-    const chunks: string[] = [];
+    let output = "";
     let row: JobRow | undefined;
     let handle: StreamHandle | undefined;
     let settled = false;
@@ -80,7 +98,7 @@ export function followJob(
       if (settled) return;
       settled = true;
       handle?.cancel();
-      resolve({ ...(row === undefined ? {} : { row }), text: chunks.join("") });
+      resolve({ ...(row === undefined ? {} : { row }), text: output });
     }
     handle = wire.open(
       "job/follow",
@@ -97,7 +115,7 @@ export function followJob(
               .map((chunk) => (typeof chunk?.text === "string" ? chunk.text : ""))
               .join("");
             if (text !== "") {
-              chunks.push(text);
+              output = appendBoundedTail(output, text);
               onFrame?.({ type: "output", text });
             }
             return;

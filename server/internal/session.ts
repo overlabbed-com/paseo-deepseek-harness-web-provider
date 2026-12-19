@@ -35,7 +35,7 @@ import {
 import { encodeContent } from "./prompt.js";
 import { AssistantStreamFold } from "./assistant-stream.js";
 import { actionCardFrameIssue } from "./frames.js";
-import { followJob, isJobRow, jobRows, type JobRow } from "./jobs.js";
+import { appendBoundedTail, followJob, isJobRow, jobRows, type JobRow } from "./jobs.js";
 import {
   actionCardItem,
   assistantMessageItem,
@@ -856,12 +856,15 @@ export class Session {
 
   async interrupt(): Promise<void> {
     if (this.closed) return;
+    // Capture the turn before awaiting the cancel reply: the host may abort
+    // this turn and start the next queued one before the reply is processed.
+    // The fallback timer must only ever target the turn captured here.
+    const turn = this.currentTurn;
     const result = await this.options.wire.call("session/cancel", {
       request: { sessionId: this.nativeId },
     });
     if (!result.ok) throw new DshError(result.error.message, result.error.code);
-    const turn = this.currentTurn;
-    if (turn === null) return;
+    if (turn === null || this.currentTurn?.id !== turn.id) return;
     // A host that acknowledges the cancel but never closes the turn would leave
     // the daemon waiting forever; settle it ourselves after a bounded grace.
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
@@ -1206,6 +1209,7 @@ export class Session {
     const prefix = [this.systemPromptPrefix, this.flowlyPrefix]
       .filter((entry): entry is string => typeof entry === "string")
       .join("\n\n");
+    let appliedPrefix = false;
     if (prefix !== "") {
       const firstText = content.findIndex((block) => block.type === "text");
       if (firstText !== -1) {
@@ -1214,8 +1218,7 @@ export class Session {
           type: "text",
           text: `${prefix}\n\n${block.text}`,
         };
-        this.systemPromptPrefix = undefined;
-        this.flowlyPrefix = undefined;
+        appliedPrefix = true;
       }
     }
     if (prompt.outputSchema !== undefined) {
@@ -1253,6 +1256,12 @@ export class Session {
       if (!steering) this.forgetPendingTurn(turnId);
       this.failPrompt(prompt.clientMessageId, result.error.message, result.error.code);
       return;
+    }
+    if (appliedPrefix) {
+      // The standing instructions rode the prompt the host accepted; clear
+      // them only now so a refused first prompt leaves them pending for retry.
+      this.systemPromptPrefix = undefined;
+      this.flowlyPrefix = undefined;
     }
     this.options.emit({
       type: "session.prompt_result",
@@ -2734,7 +2743,10 @@ export class Session {
       { jobId, ...(this.nativeId === "" ? {} : { sessionId: this.nativeId }) },
       (frame) => {
         if (frame.type === "output" && frame.text !== undefined) {
-          this.jobOutput.set(jobId, (this.jobOutput.get(jobId) ?? "") + frame.text);
+          this.jobOutput.set(
+            jobId,
+            appendBoundedTail(this.jobOutput.get(jobId) ?? "", frame.text),
+          );
           return;
         }
         if (frame.type === "status" && isJobRow(frame.row)) {
