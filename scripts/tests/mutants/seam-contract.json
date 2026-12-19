@@ -1,0 +1,41 @@
+[
+  {
+    "name": "catalog-old-name-only",
+    "why": "Reverts the DSH 0.3.0-rc.1 catalog adoption: call the pre-release name only. If the catalog test still passes, the test does not prove the fix.",
+    "file": "server/provider.ts",
+    "tree": "../",
+    "substitute": [
+      [
+        "const current = await target.wire.call(\"models/catalog\", {});",
+        "const current = await target.wire.call(\"session/modelCatalog\", {});"
+      ]
+    ],
+    "test": "npx vitest run server/provider.test.ts"
+  },
+  {
+    "name": "card-act-old-key",
+    "why": "Reverts the action-card identity fix: send callId instead of cardId. If the act round-trip test still passes, it never asserted the wire key.",
+    "file": "server/internal/session.ts",
+    "tree": "../../",
+    "substitute": [
+      [
+        "      cardId,\n      verb,",
+        "      callId: cardId,\n      verb,"
+      ]
+    ],
+    "test": "npx vitest run server/provider.test.ts"
+  },
+  {
+    "name": "card-read-old-field",
+    "why": "Reverts the card view read: take the identity from the proposal's pre-release callId field instead of cardId. If the view-keyed-by-a-legacy-id test still passes, it does not prove the field is read.",
+    "file": "server/internal/session.ts",
+    "tree": "../../",
+    "substitute": [
+      [
+        "const reported = typeof value.cardId === \"string\" && value.cardId !== \"\" ? value.cardId : key;",
+        "const reported = typeof value.callId === \"string\" && value.callId !== \"\" ? value.callId : key;"
+      ]
+    ],
+    "test": "npx vitest run server/provider.test.ts"
+  }
+]

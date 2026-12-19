@@ -1,0 +1,301 @@
+{
+  "generatedFrom": "server/**/*.ts (non-test)",
+  "methods": {
+    "actionCards/act": [
+      "internal/session.ts"
+    ],
+    "agentPresets/composed": [
+      "internal/session.ts"
+    ],
+    "agentPresets/list": [
+      "internal/session.ts",
+      "provider.ts"
+    ],
+    "agentPresets/select": [
+      "internal/session.ts"
+    ],
+    "agentTeams/setEnabled": [
+      "internal/session.ts"
+    ],
+    "commands/execute": [
+      "internal/session.ts"
+    ],
+    "commands/list": [
+      "internal/session.ts"
+    ],
+    "fileUploads/upload": [
+      "internal/session.ts"
+    ],
+    "goals/get": [
+      "internal/session.ts"
+    ],
+    "job/follow": [
+      "internal/jobs.ts"
+    ],
+    "job/kill": [
+      "internal/jobs.ts"
+    ],
+    "job/list": [
+      "internal/jobs.ts"
+    ],
+    "models/catalog": [
+      "provider.ts"
+    ],
+    "permissionPresets/catalog": [
+      "internal/session.ts"
+    ],
+    "permissionPresets/set": [
+      "internal/session.ts"
+    ],
+    "schedule/catalog": [
+      "provider.ts"
+    ],
+    "session/attachment": [
+      "internal/session.ts"
+    ],
+    "session/cancel": [
+      "internal/session.ts"
+    ],
+    "session/create": [
+      "internal/session.ts"
+    ],
+    "session/follow": [
+      "internal/session.ts"
+    ],
+    "session/fork": [
+      "internal/session.ts"
+    ],
+    "session/list": [
+      "provider.ts"
+    ],
+    "session/modelCatalog": [
+      "provider.ts"
+    ],
+    "session/observeProjections": [
+      "internal/session.ts"
+    ],
+    "session/prompt": [
+      "internal/session.ts"
+    ],
+    "session/rename": [
+      "internal/session.ts"
+    ],
+    "session/search": [
+      "provider.ts"
+    ],
+    "session/selectModel": [
+      "internal/session.ts"
+    ],
+    "session/state": [
+      "internal/session.ts"
+    ],
+    "skills/list": [
+      "internal/session.ts"
+    ],
+    "subagents/selectModelByUser": [
+      "internal/session.ts"
+    ],
+    "terminal/attach": [
+      "terminal-panel.ts"
+    ],
+    "terminal/create": [
+      "terminal-panel.ts"
+    ],
+    "terminal/handBack": [
+      "terminal-panel.ts"
+    ],
+    "terminal/list": [
+      "provider.ts",
+      "terminal-panel.ts"
+    ],
+    "terminal/watch": [
+      "provider.ts"
+    ],
+    "workspace/follow": [
+      "provider.ts"
+    ]
+  },
+  "events": {
+    "assistant/attempt": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "assistant/message": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "command/done": [
+      "internal/session.ts"
+    ],
+    "compaction/end": [
+      "internal/session.ts"
+    ],
+    "compaction/start": [
+      "internal/session.ts"
+    ],
+    "compaction/summary": [
+      "internal/session.ts"
+    ],
+    "deliverables/presented": [
+      "internal/session.ts"
+    ],
+    "goal/change": [
+      "internal/session.ts"
+    ],
+    "job/registered": [
+      "internal/session.ts"
+    ],
+    "job/settled": [
+      "internal/session.ts"
+    ],
+    "llm/retry-started": [
+      "internal/session.ts"
+    ],
+    "plan/mode": [
+      "internal/session.ts"
+    ],
+    "session/title": [
+      "internal/session.ts"
+    ],
+    "step/end": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "step/start": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "subagent/catalog": [
+      "internal/session.ts"
+    ],
+    "team/member": [
+      "internal/session.ts"
+    ],
+    "team/message/queued": [
+      "internal/session.ts"
+    ],
+    "team/mode": [
+      "internal/session.ts"
+    ],
+    "team/task": [
+      "internal/session.ts"
+    ],
+    "todo/write": [
+      "internal/session.ts"
+    ],
+    "tool/call": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "tool/result": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "turn/end": [
+      "internal/folds/session-stats.ts",
+      "internal/session.ts"
+    ],
+    "turn/start": [
+      "internal/session.ts"
+    ],
+    "user/message": [
+      "internal/session.ts"
+    ]
+  },
+  "references": {
+    "gateway/interactions-forbidden": [
+      "provider.ts"
+    ],
+    "gateway/method-unavailable": [
+      "internal/session.ts",
+      "provider.ts"
+    ],
+    "goals/clear": [
+      "internal/session.ts"
+    ],
+    "goals/complete": [
+      "internal/session.ts"
+    ],
+    "goals/create": [
+      "internal/session.ts"
+    ],
+    "goals/edit": [
+      "internal/session.ts"
+    ],
+    "goals/pause": [
+      "internal/session.ts"
+    ],
+    "goals/resume": [
+      "internal/session.ts"
+    ],
+    "messageFeedback/delete": [
+      "internal/session.ts"
+    ],
+    "messageFeedback/list": [
+      "internal/session.ts"
+    ],
+    "messageFeedback/put": [
+      "internal/session.ts"
+    ],
+    "schedule/catalog": [
+      "internal/schedules.ts"
+    ],
+    "schedule/changed": [
+      "provider.ts"
+    ],
+    "schedule/deleteInactive": [
+      "internal/schedules.ts"
+    ],
+    "schedule/deliveryLimits": [
+      "internal/schedules.ts"
+    ],
+    "session/cancel": [
+      "internal/transport-acp.ts"
+    ],
+    "session/close": [
+      "internal/transport-acp.ts"
+    ],
+    "session/list": [
+      "internal/transport-acp.ts"
+    ],
+    "session/new": [
+      "internal/transport-acp.ts"
+    ],
+    "session/prompt": [
+      "internal/transport-acp.ts"
+    ],
+    "session/request_permission": [
+      "internal/transport-acp.ts"
+    ],
+    "session/resume": [
+      "internal/transport-acp.ts"
+    ],
+    "session/set_config_option": [
+      "internal/transport-acp.ts"
+    ],
+    "session/update": [
+      "internal/transport-acp.ts"
+    ],
+    "sessionFeedback/record": [
+      "internal/session.ts"
+    ],
+    "terminal/create": [
+      "provider.ts"
+    ],
+    "terminal/environment": [
+      "provider.ts"
+    ],
+    "terminal/rename": [
+      "provider.ts"
+    ],
+    "terminal/shells": [
+      "provider.ts"
+    ],
+    "workspace/archiveSession": [
+      "provider.ts"
+    ],
+    "workspace/unarchiveSession": [
+      "provider.ts"
+    ]
+  }
+}

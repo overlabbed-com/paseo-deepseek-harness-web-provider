@@ -1,0 +1,48 @@
+{
+  "name": "paseo-deepseek-harness-web-provider",
+  "version": "0.1.0",
+  "description": "Deepseek Harness provider for Paseo (dsh web host)",
+  "files": [
+    "paseo-plugin.json",
+    "README.md",
+    "icon.svg",
+    "index.server.ts",
+    "index.client.tsx",
+    "scripts/dsh-web-host.sh",
+    "scripts/dsh-web-host-extract.mjs",
+    "server/",
+    "client/",
+    "shared/"
+  ],
+  "devDependencies": {
+    "@getpaseo/plugin": "^0.16.0",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.12.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "vitest": "^5.0.5",
+    "zod": "^4.4.3"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:live": "DSH_WEB_LIVE=1 vitest run server/live.test.ts server/live-v1-probe.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "MIT",
+  "author": "overlabbed.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/overlabbed-com/paseo-deepseek-harness-web-provider.git"
+  },
+  "homepage": "https://github.com/overlabbed-com/paseo-deepseek-harness-web-provider#readme",
+  "bugs": {
+    "url": "https://github.com/overlabbed-com/paseo-deepseek-harness-web-provider/issues"
+  },
+  "dependencies": {
+    "@electron/asar": "^4.3.2",
+    "yauzl": "^3.4.0"
+  }
+}

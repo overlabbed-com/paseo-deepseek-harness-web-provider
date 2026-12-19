@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022", "DOM"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "useUnknownInCatchVariables": true,
+    "types": ["node"]
+  },
+  // The typecheck gate is bootstrapped by the terminal-panel slice: it covers
+  // every source file plus the new panel tests. The pre-existing test files
+  // (provider.test.ts, the live-* probes, internal tests) predate any
+  // typecheck and are excluded until a dedicated typing pass lands.
+  "files": ["server/terminal-panel.test.ts"],
+  "include": [
+    "index.server.ts",
+    "index.client.tsx",
+    "server/**/*.ts",
+    "client/**/*.tsx",
+    "shared/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "test",
+    "server/provider.test.ts",
+    "server/live.test.ts",
+    "server/live-*.test.ts",
+    "server/internal/*.test.ts"
+  ]
+}
