@@ -9,7 +9,7 @@ type Run = (command: string, args: string[]) => string;
 /** This plugin's id in paseo-plugin.json / the daemon config. */
 const PLUGIN_ID = "dsh-web-provider";
 
-function paseoHome(): string {
+export function paseoHome(): string {
   return process.env.PASEO_HOME ?? join(homedir(), ".paseo");
 }
 

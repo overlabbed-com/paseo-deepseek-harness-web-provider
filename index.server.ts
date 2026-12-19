@@ -3,6 +3,7 @@ import { createDshWebProvider } from "./server/provider.js";
 import { registerTerminalPanelHandlers } from "./server/terminal-panel.js";
 import { actActionCard, fetchAttachment } from "./server/internal/surface-registry.js";
 import { logProviderCode } from "./server/internal/version.js";
+import { installStableLauncher } from "./server/internal/launcher.js";
 import { startDeadProjectSweep } from "./server/internal/dead-projects.js";
 import { ACT_CARD_RPC, ATTACHMENT_RPC } from "./shared/timeline.js";
 
@@ -12,6 +13,11 @@ export default function contribute(server: PluginServerContext) {
   // config because the bundle cannot see its own path (esbuild empties
   // import.meta). Synchronous so the stdout line lands in load-time capture.
   logProviderCode();
+  // For a managed checkout, write/refresh the stable launcher stub before the
+  // provider registers its command: during an in-place update the config still
+  // names the previous checkout, which the daemon deletes afterwards
+  // (internal/launcher.ts has the measurement).
+  installStableLauncher();
   server.handle(ACT_CARD_RPC, async (input) =>
     ACT_CARD_RPC.output.parse(await actActionCard(input)),
   );
