@@ -311,6 +311,18 @@ function broadcastWaterfall(session, eventId, request) {
   }
 }
 
+function broadcastApproval(session, eventId, request) {
+  for (const stream of eventStreams) {
+    send(stream, {
+      type: "waterfall",
+      event: "approval/request",
+      eventId,
+      agentId: session.id ?? "session-fake-1",
+      request,
+    });
+  }
+}
+
 function broadcast(session, event) {
   // The per-session seq is the fork boundary space (the real host numbers the
   // durable log globally per session, not per stream).
@@ -1629,16 +1641,24 @@ function dispatchSession(method, request, res, rpcId) {
 function acceptWaterfallAnswer(request, res, rpcId) {
   const outcome = request.outcome;
   const answers = outcome?.value?.answers;
-  const valid =
+  const answersValid =
     outcome?.kind === "result" &&
     Array.isArray(answers) &&
     answers.length > 0 &&
     typeof answers[0]?.id === "string" &&
     Array.isArray(answers[0]?.selected);
-  if (!valid) {
+  const approvalValid =
+    outcome?.kind === "result" &&
+    ["allowed-once", "rejected", "cancelled", "unavailable"].includes(outcome.value);
+  if (!answersValid && !approvalValid) {
     fail(res, rpcId, "BAD_ANSWER", "waterfall answer is malformed");
     return;
   }
+  void record("$events/result", {
+    clientId: request.clientId,
+    eventId: request.eventId,
+    outcome,
+  });
   ok(res, rpcId, true);
 }
 
@@ -1720,6 +1740,25 @@ function acceptPrompt(request, res, rpcId) {
         },
       ],
       // `exit_plan_mode` asks without a `wait`; the waterfall eventId is the identity.
+    });
+  }
+  if (text.includes("approve-tool-cancel")) {
+    broadcastApproval(session, "evt-approval-cancel", {
+      toolName: "bash",
+      callId: "call-approval-cancel",
+      reason: "Cancelled elsewhere",
+    });
+    setTimeout(() => {
+      for (const stream of eventStreams) {
+        send(stream, { type: "cancel", eventId: "evt-approval-cancel" });
+      }
+    }, 50);
+  } else if (text.includes("approve-tool")) {
+    broadcastApproval(session, "evt-approval", {
+      toolName: "bash",
+      callId: "call-approval-1",
+      reason: "Run a command outside the workspace sandbox",
+      displayReason: { en: "Run a command outside the workspace sandbox" },
     });
   }
   // A prompt mentioning "long" keeps its turn open so the suite can interrupt it.

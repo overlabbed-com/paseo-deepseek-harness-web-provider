@@ -22,7 +22,18 @@ const KNOWN_PRIMARY: Record<string, PrimaryAction> = {
   enable_official_plugin: { verb: "enable", label: "Enable" },
 };
 
-export function primaryActionFor(card: Pick<ActionCardItemData, "action" | "title">): PrimaryAction {
+export function primaryActionFor(
+  card: Pick<ActionCardItemData, "action" | "title" | "decision">,
+): PrimaryAction {
+  // DSH records blocked install scripts on a failed enable_official_plugin
+  // decision. Its host only runs those scripts on the explicit `approve` verb;
+  // re-sending `enable` fails the same install again (0.3.0-rc.4).
+  if (card.action === "enable_official_plugin" && card.decision?.phase === "failed") {
+    const pendingBuilds = card.decision.data?.pendingBuilds;
+    if (Array.isArray(pendingBuilds) && pendingBuilds.length > 0) {
+      return { verb: "approve", label: "Allow these scripts and retry" };
+    }
+  }
   const known = KNOWN_PRIMARY[card.action];
   if (known !== undefined) return known;
   const title = card.title.trim();
