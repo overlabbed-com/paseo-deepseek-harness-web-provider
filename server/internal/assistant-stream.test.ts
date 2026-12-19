@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AssistantStreamFold, expandBaselineStream } from "./assistant-stream.js";
 
 /** A chunk frame the way the wire carries it. */
-function chunk(index: number, c: unknown): unknown {
+function chunk(index: number, c: unknown): Record<string, any> {
   return { type: "chunk", attemptId: "a1", revision: 0, index, time: 0, chunk: c };
 }
 

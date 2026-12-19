@@ -18,7 +18,7 @@ import { parseTypertHost } from './lib/typert.mjs';
 /** Bump when the extracted surface shape changes; recorded in snapshot provenance. */
 export const SURFACE_EXTRACTOR_VERSION = '1';
 
-/** Merge parsed per-package records into the canonical surface document. */
+/** Merge parsed per-package records into the canonical surface document. @param {any[]} records @param {any} meta @returns {any} */
 export function buildSurface(records, meta) {
   const packages = {};
   for (const rec of records) {
@@ -42,6 +42,7 @@ export function buildSurface(records, meta) {
   };
 }
 
+/** @param {any} surface @returns {{packages: number, methods: number, parameters: number}} */
 export function surfaceCounts(surface) {
   let methods = 0;
   let parameters = 0;

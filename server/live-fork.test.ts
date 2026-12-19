@@ -76,10 +76,9 @@ live("dsh web host session/fork contract", () => {
 
         // The documented default: no atSeq — latest completed-turn prefix.
         const forked = await host.wire.call("session/fork", { request: { sessionId } });
-        console.log(
-          `PROBE fork ok=${String(forked.ok)} value=${JSON.stringify(forked.value)?.slice(0, 120) ?? JSON.stringify(forked.error).slice(0, 200)}`,
-        );
         expect(forked.ok).toBe(true);
+        if (!forked.ok) throw new Error(forked.error.message);
+        console.log(`PROBE fork ok=true value=${JSON.stringify(forked.value)?.slice(0, 120)}`);
         const childId = (forked.value as { sessionId?: unknown }).sessionId;
         expect(typeof childId).toBe("string");
         expect(childId).toMatch(/^session-/);

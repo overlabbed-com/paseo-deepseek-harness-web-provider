@@ -13,7 +13,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 
-/** Leaf-level diff of two JSON values: [{ path, before, after }]. */
+/** Leaf-level diff of two JSON values: [{ path, before, after }]. @param {any} a @param {any} b @param {string} [at] @returns {Array<{path: string, before: any, after: any}>} */
 export function deepDiff(a, b, at = '') {
   const changes = [];
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -36,6 +36,7 @@ export function deepDiff(a, b, at = '') {
   return changes;
 }
 
+/** @param {any} prev @param {any} next @param {any} [seams] @returns {Record<string, any>} */
 export function diffSurfaces(prev, next, seams = {}) {
   const verdict = {
     base: prev.version ?? null,
@@ -122,6 +123,7 @@ export function diffSurfaces(prev, next, seams = {}) {
 
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
+/** @param {Record<string, any>} verdict @param {Record<string, any>} [extra] @returns {string} */
 export function reportMarkdown(verdict, extra = {}) {
   const lines = [];
   lines.push(`# DSH surface diff — ${verdict.base} → ${verdict.target}`);

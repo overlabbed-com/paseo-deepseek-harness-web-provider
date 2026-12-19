@@ -58,6 +58,7 @@ live("dsh-web live v1 probe", () => {
       request: { cwd },
     });
     expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.error.message);
     const sessionId = (created.value as { sessionId: string }).sessionId;
 
     const steer = await host.wire.call("session/prompt", {
@@ -106,6 +107,7 @@ live("dsh-web live v1 probe", () => {
       request: { cwd },
     });
     expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.error.message);
     const sessionId = (created.value as { sessionId: string }).sessionId;
 
     // The png's 8-byte signature is enough to prove the pipeline; the host
@@ -118,6 +120,7 @@ live("dsh-web live v1 probe", () => {
     });
     console.log(`PROBE upload :: ${JSON.stringify(upload).slice(0, 300)}`);
     expect(upload.ok).toBe(true);
+    if (!upload.ok) throw new Error(upload.error.message);
     const receiptId = (upload.value as { receiptId?: string }).receiptId;
     expect(typeof receiptId).toBe("string");
 
@@ -135,10 +138,12 @@ live("dsh-web live v1 probe", () => {
 
   it("locates the imageLimits namespace", async () => {
     const described = await host.wire.call("settings/describe", {});
+    if (!described.ok) throw new Error(described.error.message);
     const namespaces = (described.value as { namespaces?: Array<{ ns: string }> })?.namespaces ?? [];
     console.log(`PROBE namespaces :: ${namespaces.map((n) => n.ns).join(",")}`);
     // The session-attachment surface may carry limits per session.
     const created = await host.wire.call("session/create", { request: { cwd } });
+    if (!created.ok) throw new Error(created.error.message);
     const sessionId = (created.value as { sessionId: string }).sessionId;
     const attach = await host.wire.call("session/attachment", { request: { sessionId } });
     console.log(`PROBE session-attachment :: ${JSON.stringify(attach).slice(0, 400)}`);

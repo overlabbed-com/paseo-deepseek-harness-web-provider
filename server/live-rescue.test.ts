@@ -111,7 +111,9 @@ live("dsh-web live: the rescue profile (SEAM-05)", () => {
       await wait((event) => event.type === "session.ready" && event.requestId === "rescue-open");
       const opened = await wait((event) => event.type === "session.opened");
       if (opened.type !== "session.opened") throw new Error("opened missing");
-      nativeSessionId = opened.persistence?.data.sessionId;
+      nativeSessionId = (
+        opened.persistence?.data as { sessionId?: string } | null | undefined
+      )?.sessionId;
       expect(nativeSessionId).toMatch(/^session-/);
       console.log(`PASS check=rescue-boot :: native session ${String(nativeSessionId)}`);
 

@@ -97,7 +97,11 @@ live("dsh web host cold-session contract", () => {
 
         const state = await hostB.wire.call("session/state", { request: { sessionId } });
         console.log(
-          `PROBE phase2 state ok=${String(state.ok)} value=${JSON.stringify(state.value)?.slice(0, 200) ?? JSON.stringify(state.error).slice(0, 200)}`,
+          `PROBE phase2 state ok=${String(state.ok)} ${
+            state.ok
+              ? `value=${JSON.stringify(state.value)?.slice(0, 200)}`
+              : `error=${JSON.stringify(state.error).slice(0, 200)}`
+          }`,
         );
 
         const prompt2 = await hostB.wire.call("session/prompt", {

@@ -31,6 +31,17 @@ describe("launcherCommand", () => {
   });
 
   it("falls back to dsh on PATH when the plugin directory is unknown", () => {
-    expect(launcherCommand(undefined)).toBe("dsh");
+    // An empty PASEO_HOME is what an unknown plugin directory looks like; the
+    // real ~/.paseo on a developer machine would otherwise leak into the test.
+    const emptyHome = mkdtempSync(join(tmpdir(), "launcher-home-"));
+    roots.push(emptyHome);
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = emptyHome;
+    try {
+      expect(launcherCommand(undefined)).toBe("dsh");
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    }
   });
 });

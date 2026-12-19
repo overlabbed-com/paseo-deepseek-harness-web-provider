@@ -140,12 +140,15 @@ function renamed(payload: Record<string, unknown>, path: string, to: string): Re
 }
 
 /** The verb input a daemon sends: the payload plus its own verb string. */
-function inputOf(probe: Probe, payload: Record<string, unknown> = probe.payload): Record<string, unknown> {
+function inputOf(
+  probe: Probe,
+  payload: Record<string, unknown> = probe.payload,
+): { type: string } & Record<string, unknown> {
   return { type: probe.verb, ...payload };
 }
 
 /** The refusal for a payload, or a failure if it was accepted. */
-function refusal(payload: Record<string, unknown>): DshError {
+function refusal(payload: { type: string } & Record<string, unknown>): DshError {
   try {
     assertInbound(payload);
   } catch (error) {

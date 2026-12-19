@@ -38,7 +38,7 @@ export function projectPathState(path: string): ProjectPathState {
   }
 }
 
-interface ManagedProject {
+export interface ManagedProject {
   projectId: string;
   name?: string | null;
   /** The workspace root path, i.e. what the daemon registered the Project on. */

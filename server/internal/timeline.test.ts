@@ -120,7 +120,7 @@ describe("toolDetail named mappings (C-02)", () => {
     for (const name of Object.keys(NAMED_TOOLS)) {
       const detail = toolDetail(name, {});
       expect(detail.type, name).not.toBe("unknown");
-      if (detail.type === "plain_text") expect(detail.label.length, name).toBeGreaterThan(0);
+      if (detail.type === "plain_text") expect((detail.label ?? "").length, name).toBeGreaterThan(0);
     }
     // Non-object input must fall back without crashing, for every tool.
     for (const name of Object.keys(NAMED_TOOLS)) {

@@ -30,6 +30,8 @@ function add(map, name, file) {
 /**
  * sources: Array of { file, content } (file = repo-relative posix path).
  * Returns { methods, events, references } — name → sorted file lists.
+ * @param {Array<{file: string, content: string}>} sources
+ * @returns {{methods: Record<string, string[]>, events: Record<string, string[]>, references: Record<string, string[]>}}
  */
 export function scanSeams(sources) {
   const methods = {};
@@ -58,7 +60,7 @@ export function scanSeams(sources) {
   return { methods: sortNames(methods), events: sortNames(events), references: sortNames(references) };
 }
 
-/** Gather { file, content } for every non-test TypeScript file under rootDir. */
+/** Gather { file, content } for every non-test TypeScript file under rootDir. @param {string} rootDir @returns {Promise<Array<{file: string, content: string}>>} */
 export async function collectServerSources(rootDir) {
   const out = [];
   async function walk(dir) {
