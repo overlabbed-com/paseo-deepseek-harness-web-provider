@@ -157,6 +157,36 @@ describe("reportMarkdown", () => {
     expect(md).toContain("`a/list`");
     expect(md).toContain("counted from the release");
   });
+
+  it("flags a changed event as breaking when the provider consumes that event (finding 19)", () => {
+    const prev = surface("0.1", {
+      "@deepseek-ai/dsh-a": {
+        methods: {},
+        events: [{ name: "a/changed", mode: "emit" }],
+      },
+    });
+    const next = surface("0.2", {
+      "@deepseek-ai/dsh-a": {
+        methods: {},
+        events: [{ name: "a/changed", mode: "broadcast" }],
+      },
+    });
+    const seams = {
+      methods: {},
+      events: { "a/changed": ["server/internal/session.ts"] },
+      references: {},
+    };
+    const verdict = diffSurfaces(prev, next, seams);
+    expect(verdict.events.changed).toHaveLength(1);
+    expect(verdict.breaking).toContainEqual(
+      expect.objectContaining({
+        name: "a/changed",
+        kind: "changed",
+        packages: ["@deepseek-ai/dsh-a"],
+      }),
+    );
+    expect(verdict.breaking).toHaveLength(1);
+  });
 });
 
 describe("hostPackages diff (internal release versions)", () => {

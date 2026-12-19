@@ -1,6 +1,12 @@
 {
   "generatedFrom": "server/**/*.ts (non-test)",
   "methods": {
+    "$events": [
+      "provider.ts"
+    ],
+    "$events/result": [
+      "provider.ts"
+    ],
     "actionCards/act": [
       "internal/session.ts"
     ],
@@ -261,6 +267,9 @@
     "session/new": [
       "internal/transport-acp.ts"
     ],
+    "session/not-found": [
+      "internal/session.ts"
+    ],
     "session/prompt": [
       "internal/transport-acp.ts"
     ],
@@ -272,6 +281,9 @@
     ],
     "session/set_config_option": [
       "internal/transport-acp.ts"
+    ],
+    "session/unknown": [
+      "internal/session.ts"
     ],
     "session/update": [
       "internal/transport-acp.ts"

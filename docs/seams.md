@@ -16,7 +16,7 @@ side is this document.
 | Surface | Direction | Count | Defined by |
 | --- | --- | --- | --- |
 | Paseo → provider | Paseo calls in | 30 verbs | Paseo for 12, this provider for 18 |
-| provider → DSH | the provider calls out | 35 seams | DSH's descriptor table |
+| provider → DSH | the provider calls out | 39 wire routes | DSH's descriptor table + the internal gateway events |
 | provider → Paseo | the provider pushes back | events and frames | this provider |
 
 ## Surface 1 — the 30 verbs Paseo sends
@@ -73,9 +73,9 @@ one where it enters `dispatch()`, so a malformed payload fails with the verb and
 the field named. The declaration and its conformance tests live in
 `server/internal/inbound.ts`.
 
-## Surface 2 — the 35 seams the provider sends to DSH
+## Surface 2 — the 39 seams the provider sends to DSH
 
-Twenty-eight are request and response, opened with `wire.call`. Seven are
+Thirty-one are request and response, opened with `wire.call`. Eight are
 streams, opened with `wire.open`. `provider-seams.json` is the machine-readable
 copy of this map and the seam gate reads it; regenerate it with
 `node tools/surface/provider-seams.mjs` rather than editing it.
@@ -83,23 +83,23 @@ copy of this map and the seam gate reads it; regenerate it with
 | Namespace | Seams | Owner |
 | --- | --- | --- |
 | `session` | 13 | `internal/session.ts`, `provider.ts` |
-| `terminal` | 4 | `terminal-panel.ts`, `provider.ts` |
+| `terminal` | 5 | `terminal-panel.ts`, `provider.ts` |
 | `agentPresets` | 3 | `internal/session.ts`, `provider.ts` |
 | `job` | 3 | `internal/jobs.ts` |
 | `commands` | 2 | `internal/session.ts` |
 | `permissionPresets` | 2 | `internal/session.ts` |
-| `actionCards`, `agentTeams`, `fileUploads`, `goals`, `models`, `schedule`, `skills`, `workspace` | 1 each | as named in the JSON |
+| `$events` (`$events`, `$events/result`) | 2 | `provider.ts` |
+| `actionCards`, `agentTeams`, `fileUploads`, `goals`, `models`, `schedule`, `skills`, `subagents`, `workspace` | 1 each | as named in the JSON |
 
 Streams: `session/follow`, `workspace/follow`, `job/follow`, `job/list`,
-`session/observeProjections`, `terminal/attach`, `terminal/watch`.
+`session/observeProjections`, `terminal/attach`, `terminal/watch`, `$events`.
 
 The two `$`-prefixed names (`$events`, `$events/result`) are internal routes, not
 typert host methods: they ride the gateway's own event channel and no DSH package
-publishes a descriptor for them. **They are not in `provider-seams.json`.** The
-generator in this tree (`tools/surface/lib/seams.mjs`) matches only names that
-start `[a-zA-Z]`, so a `$` route is skipped; an earlier generator carried an
-explicit internal-route shape and this one does not. Until that returns, the
-baseline is missing two real edges and a rename of either would not be flagged.
+publishes a descriptor for them. The scanner (`tools/surface/lib/seams.mjs`)
+matches `$`-prefixed route names too, so both are in `provider-seams.json`
+(39 methods: 37 DSH methods plus these two internal routes) and a rename of
+either is flagged like any other seam.
 
 ### One seam is a deliberate fallback
 

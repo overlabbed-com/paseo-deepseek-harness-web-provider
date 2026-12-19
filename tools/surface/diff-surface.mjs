@@ -109,13 +109,18 @@ export function diffSurfaces(prev, next, seams = {}) {
       verdict.breaking.push({ name, kind: 'removed', packages: before.map((b) => b.pkg) });
       continue;
     }
-    for (const { pkg } of before) {
-      const pm = nextPkgs[pkg]?.methods?.[name];
-      const nm = prevPkgs[pkg]?.methods?.[name];
-      if (pm && nm) {
-        const changes = deepDiff(nm, pm);
-        if (changes.length > 0) verdict.breaking.push({ name, kind: 'changed', packages: [pkg], changes });
+    for (const { pkg, kind } of before) {
+      let changes = [];
+      if (kind === 'method') {
+        const nextMethod = nextPkgs[pkg]?.methods?.[name];
+        const prevMethod = prevPkgs[pkg]?.methods?.[name];
+        if (nextMethod && prevMethod) changes = deepDiff(prevMethod, nextMethod);
+      } else {
+        const nextEvent = (nextPkgs[pkg]?.events ?? []).find((e) => e.name === name);
+        const prevEvent = (prevPkgs[pkg]?.events ?? []).find((e) => e.name === name);
+        if (nextEvent && prevEvent) changes = deepDiff(prevEvent, nextEvent);
       }
+      if (changes.length > 0) verdict.breaking.push({ name, kind: 'changed', packages: [pkg], changes });
     }
   }
   return verdict;
