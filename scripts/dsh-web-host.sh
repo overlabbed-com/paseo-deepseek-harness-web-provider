@@ -39,15 +39,24 @@ APP="${DSH_APP_BUNDLE:-/Applications/DeepSeek Harness.app}"
 ASAR="$APP/Contents/Resources/app.asar"
 
 # Answer a version query before touching anything else: it is the probe Paseo
-# uses to decide whether this provider is available at all.
+# uses to decide whether this provider is available at all. A probe that cannot
+# reach a real DSH install must fail — printing "unknown" with exit 0 made the
+# provider look available on hosts where every session then failed to boot
+# (audit finding 17).
 case "${1:-}" in
   --version|-V)
     if [ -f "$APP/Contents/Info.plist" ]; then
-      defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || echo unknown
-    else
-      "${DSH_BIN:-dsh}" --version 2>/dev/null || echo unknown
+      version="$(defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || true)"
+      if [ -n "$version" ]; then
+        printf '%s\n' "$version"
+        exit 0
+      fi
     fi
-    exit 0
+    if command -v "${DSH_BIN:-dsh}" >/dev/null 2>&1; then
+      exec "${DSH_BIN:-dsh}" --version
+    fi
+    echo "dsh-web-host: no DSH app bundle at $APP and ${DSH_BIN:-dsh} is not on PATH" >&2
+    exit 1
     ;;
 esac
 
