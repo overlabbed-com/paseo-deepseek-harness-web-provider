@@ -226,8 +226,14 @@ interface PendingQuestion {
 const SNAPSHOT_TIMEOUT_MS = 30_000;
 /** The Paseo settings id for DSH's permission preset. */
 const PERMISSION_SETTING_ID = "permission_preset";
-/** The Paseo settings id for DSH's Agent Teams mode (D-23a, agentTeams/setEnabled). */
+/** The Paseo settings id for DSH's Agent Teams dropdown (D-23a, agentTeams/setEnabled). */
 const AGENT_TEAM_SETTING_ID = "agent_team";
+/** The dropdown sends "on"/"off"; earlier callers sent the underlying boolean. */
+function teamSelection(value: unknown): boolean | undefined {
+  if (value === "on" || value === true) return true;
+  if (value === "off" || value === false) return false;
+  return undefined;
+}
 const INTERRUPT_SETTLE_MS = 10_000;
 /** Capped exponential backoff for streams that fail for a non-transient reason. */
 const STREAM_RETRY_BASE_MS = 1_000;
@@ -841,22 +847,26 @@ export class Session {
         throw new DshError(`DSH has no setting ${JSON.stringify(key)}`, "UNSUPPORTED_SETTING");
       }
     }
+    const rawTeam = settings[AGENT_TEAM_SETTING_ID];
+    const team = teamSelection(rawTeam);
+    if (rawTeam !== undefined && team === undefined) {
+      throw new DshError('The agent_team setting must be "on" or "off"', "INVALID_SETTING");
+    }
     if (typeof settings[PLAN_SETTING_ID] === "boolean") {
       const active = settings[PLAN_SETTING_ID];
       await this.runLine(active ? "/plan" : "/plan off");
       this.planActive = active;
     }
     await this.applyPermissionSetting(settings[PERMISSION_SETTING_ID]);
-    if (typeof settings[AGENT_TEAM_SETTING_ID] === "boolean") {
+    if (team !== undefined) {
       // D-23a: the real host method; the `team/mode` event on the follow
       // confirms the selection and re-emits the config echo.
-      const enabled = settings[AGENT_TEAM_SETTING_ID];
       const result = await this.options.wire.call("agentTeams/setEnabled", {
         agentId: this.nativeId,
-        enabled,
+        enabled: team,
       });
       if (!result.ok) throw new DshError(result.error.message, result.error.code);
-      this.teamEnabled = enabled;
+      this.teamEnabled = team;
     }
     if (changes.mode !== undefined && changes.mode !== null) {
       if (changes.mode === PLAN_MODE_ID) {
@@ -3749,12 +3759,16 @@ export class Session {
             ? []
             : [
                 {
-                  type: "toggle" as const,
+                  type: "select" as const,
                   id: AGENT_TEAM_SETTING_ID,
                   label: "Agent teams",
                   description:
                     "DSH Agent Teams: shared task board for delegated teammates (higher token cost)",
-                  value: this.teamEnabled,
+                  value: this.teamEnabled ? "on" : "off",
+                  options: [
+                    { label: "Off", value: "off" },
+                    { label: "On", value: "on" },
+                  ],
                 },
               ]),
           ...(this.permissionOptions.length === 0
