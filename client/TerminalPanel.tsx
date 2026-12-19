@@ -9,6 +9,7 @@ import {
   terminalPanelOpen,
   terminalPanelSend,
   terminalPanelSnapshot,
+  terminalSendPayload,
 } from "../shared/terminal-panel.js";
 
 /**
@@ -100,7 +101,7 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
     if (active === null || draft === "") return;
     setBusy(true);
     try {
-      await sendCall({ agentId, terminalId: active, data: draft });
+      await sendCall({ agentId, terminalId: active, data: terminalSendPayload(draft) });
       setDraft("");
     } finally {
       setBusy(false);
