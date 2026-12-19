@@ -52,10 +52,6 @@ export function reasoningItem(id: string, text: string): ProviderTimelineItem {
   return { type: "reasoning", id, text };
 }
 
-export function errorItem(id: string, message: string): ProviderTimelineItem {
-  return { type: "error", id, message };
-}
-
 export function toolCallItem(options: {
   id: string;
   callId: string;
@@ -343,12 +339,6 @@ function searchToolName(name: string): "grep" | "glob" | "web_search" | "search"
   if (/glob/.test(name)) return "glob";
   if (/web|http/.test(name)) return "web_search";
   return "search";
-}
-
-export function resultText(value: Json | undefined): string | undefined {
-  if (value === undefined || value === null) return undefined;
-  if (typeof value === "string") return value;
-  return JSON.stringify(value);
 }
 
 /**
