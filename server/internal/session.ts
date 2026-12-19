@@ -558,6 +558,15 @@ export class Session {
     resolve: (snapshot: FollowSnapshot) => void;
     reject: (error: Error) => void;
   }> = [];
+  /**
+   * Finding 6: from the start of the open handshake's follow stream until
+   * `open()` has replayed its snapshot, live frames are queued here in arrival
+   * order. The snapshot is a point-in-time baseline; a live turn/end processed
+   * before its history is replayed would see no current turn and be dropped,
+   * after which replay would resurrect a turn whose end already arrived.
+   */
+  private followBuffering = false;
+  private readonly bufferedFollowFrames: unknown[] = [];
   private interruptTimer: NodeJS.Timeout | undefined;
   /**
    * D-01: the client-side fold joining assistant-stream frames onto the
@@ -677,6 +686,7 @@ export class Session {
     // D-10: the follow snapshot lands before `session.opened` so a reopened
     // session's title projection rides the opened event. The open flow already
     // awaited the snapshot; Paseo keys its UI on session.ready, not on opened.
+    this.followBuffering = true;
     const snapshot = await this.startFollow();
     if (this.options.subagent !== undefined) {
       // PC-05/D-05: the child announces its parent linkage BEFORE adopting its
@@ -703,6 +713,7 @@ export class Session {
       if (history === "replay") this.replay(snapshot);
       this.replayDone = true;
       this.opened = true;
+      this.flushBufferedFollowFrames();
       this.options.emit({ type: "session.ready", sessionId: this.options.id });
       return;
     }
@@ -761,6 +772,7 @@ export class Session {
     if (history === "replay") this.replay(snapshot);
     this.replayDone = true;
     this.opened = true;
+    this.flushBufferedFollowFrames();
     // D-03: the live-job roster seeds the timeline after replay — jobs the
     // log's registered events did not card (unowned rows) appear here.
     void this.seedJobs();
@@ -1039,6 +1051,13 @@ export class Session {
     // in-flight attempt.
     this.follow?.cancel();
     this.follow = null;
+    // The projection stream carries the old session id, so it must be torn
+    // down too: left non-null, openProjectionStream() below would return early
+    // and the forked child would never get a projection stream of its own.
+    this.projections?.cancel();
+    this.projections = null;
+    this.sawProjectionFrame = false;
+    this.lastSubagentTiming = undefined;
     this.streamFold.discardLive();
     this.pendingTurns.length = 0;
     this.currentTurn = null;
@@ -1067,6 +1086,7 @@ export class Session {
     this.follow = null;
     this.projections?.cancel();
     this.projections = null;
+    this.dropBufferedFollowFrames();
     this.options.emit({ type: "session.closed", sessionId: this.options.id });
     this.options.onClosed();
   }
@@ -1078,6 +1098,7 @@ export class Session {
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
     this.projections?.cancel();
     this.projections = null;
+    this.dropBufferedFollowFrames();
     this.options.emit({
       type: "session.runtime_failed",
       sessionId: this.options.id,
@@ -1455,6 +1476,19 @@ export class Session {
     });
     this.openFollowStream();
     return snapshot;
+  }
+
+  /** Apply the live frames that arrived while the snapshot was being replayed. */
+  private flushBufferedFollowFrames(): void {
+    this.followBuffering = false;
+    while (this.bufferedFollowFrames.length > 0) {
+      this.acceptFrame(this.bufferedFollowFrames.shift());
+    }
+  }
+
+  private dropBufferedFollowFrames(): void {
+    this.followBuffering = false;
+    this.bufferedFollowFrames.length = 0;
   }
 
   private openFollowStream(): void {
@@ -1838,6 +1872,16 @@ export class Session {
   private acceptFrame(value: unknown): void {
     if (typeof value !== "object" || value === null) return;
     const frame = value as { type?: unknown };
+    if (this.followBuffering) {
+      // The snapshot answering an open waiter settles the handshake; every
+      // other frame (live events, assistant-stream frames) waits until the
+      // open flow has adopted and replayed the snapshot, then drains in order.
+      const settlesOpenWaiter = frame.type === "snapshot" && this.snapshotWaiters.length > 0;
+      if (!settlesOpenWaiter) {
+        this.bufferedFollowFrames.push(value);
+        return;
+      }
+    }
     if (frame.type === "snapshot") {
       const snapshot = value as FollowSnapshot;
       const waiter = this.snapshotWaiters.shift();
@@ -1964,6 +2008,11 @@ export class Session {
     const baseline = snapshot.assistantStream?.activeAttempt;
     if (baseline !== undefined) {
       for (const item of this.streamFold.adoptBaseline(baseline)) this.item(item);
+    } else {
+      // The snapshot is authoritative for in-flight attempts: with no active
+      // attempt, a locally tracked partial is stale and must not keep consuming
+      // frames or capture a later settlement under its provisional ids.
+      this.streamFold.discardLive();
     }
   }
 
@@ -2805,6 +2854,11 @@ export class Session {
 
   private acceptTurnStart(data: Record<string, unknown>, replay: boolean): void {
     this.blank = false;
+    // Replay rebuilds the durable projection only. It must never take an id
+    // from pendingTurns or replace the live currentTurn: snapshot history holds
+    // every past turn/start, and shifting queued-prompt ids into that history
+    // leaves the queued prompt starting later under a random id Paseo never saw.
+    if (replay) return;
     const dshTurn = typeof data.turn === "number" ? data.turn : 0;
     const id = this.pendingTurns.shift() ?? `turn-${String(dshTurn)}-${randomUUID()}`;
     this.currentTurn = {
@@ -2813,7 +2867,6 @@ export class Session {
       startTotals: this.tokenUsage ? { ...this.tokenUsage } : undefined,
       startedAt: new Date().toISOString(),
     };
-    if (replay) return;
     this.options.emit({
       type: "session.turn",
       sessionId: this.options.id,
@@ -2825,6 +2878,14 @@ export class Session {
   private acceptTurnEnd(data: Record<string, unknown>, replay: boolean): void {
     const turn = this.currentTurn;
     if (turn === null) return;
+    if (replay) {
+      // Reconnect reconciliation: the snapshot's history may contain the end of
+      // the turn THIS connection is still tracking (it finished while the
+      // socket was down). Settle that live turn — never a historical turn
+      // Paseo never saw start — and ignore every other replayed turn/end.
+      const dshTurn = typeof data.turn === "number" ? data.turn : undefined;
+      if (dshTurn === undefined || dshTurn !== turn.dshTurn) return;
+    }
     if (this.interruptTimer !== undefined) {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
@@ -2846,14 +2907,13 @@ export class Session {
             ...(typeof reason?.error?.code === "string" ? { code: reason.error.code } : {}),
           }
         : undefined;
-    this.finishTurn(turn, state, error, replay);
+    this.finishTurn(turn, state, error);
   }
 
   private finishTurn(
     turn: { id: string; dshTurn: number; startTotals: TokenBuckets | undefined; startedAt: string },
     state: "completed" | "failed" | "canceled",
     error: ProviderError | undefined,
-    replay = false,
   ): void {
     this.currentTurn = null;
     // D-14: usage emission is projection-driven (the tokenUsage frame for the
@@ -2863,9 +2923,8 @@ export class Session {
     // totals plus the sessionStats projection verbatim. Keyed by the DSH
     // session id — stable across resumes. A host that serves no tokenUsage
     // projection (no DSH figures available) writes no row rather than a
-    // self-derived one. Replay must not re-write rows: the turn already has
-    // one.
-    if (this.nativeId !== undefined && !replay && this.tokenUsage !== undefined) {
+    // self-derived one.
+    if (this.nativeId !== undefined && this.tokenUsage !== undefined) {
       const start = turn.startTotals ?? zeroBuckets();
       const now = this.tokenUsage;
       this.options.usageSink?.(this.nativeId, {
@@ -2880,7 +2939,6 @@ export class Session {
         endedAt: new Date().toISOString(),
       });
     }
-    if (replay) return;
     this.options.emit({
       type: "session.turn",
       sessionId: this.options.id,

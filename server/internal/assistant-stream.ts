@@ -64,7 +64,6 @@ export class AssistantStreamFold {
     data: { turn?: unknown; interrupted?: unknown },
     replay: boolean,
   ): StreamedIds | null {
-    if (replay) return this.streamed.get(seq) ?? null;
     const live = this.live;
     if (live !== null && live.settled === seq) return this.settleLive();
     const mapped = this.streamed.get(seq);
@@ -72,6 +71,11 @@ export class AssistantStreamFold {
     // End frame lost: settle a live attempt whose turn matches (the host's own
     // fold matches settlements to attempts by turn; see ClientAssistantStream).
     // A broken attempt matches too — the settlement's full text is the repair.
+    // This also runs on reconnect replay: the durable settlement in the
+    // snapshot may be the only end signal an interrupted stream ever gets, and
+    // settling into the provisional ids overwrites the partial rows instead of
+    // emitting a second durable row beside them. The mapping is remembered so
+    // a later replay of the same seq keeps upserting the same ids.
     if (
       live !== null &&
       live.settled === null &&
@@ -79,7 +83,9 @@ export class AssistantStreamFold {
       typeof data.turn === "number" &&
       data.turn === live.turn
     ) {
-      return this.settleLive();
+      const ids = this.settleLive();
+      this.streamed.set(seq, ids);
+      return ids;
     }
     return null;
   }
@@ -187,23 +193,32 @@ export class AssistantStreamFold {
       Array.isArray(a.stream) ? a.stream : [],
       nextIndex,
     );
-    this.counter += 1;
+    // A reconnect while the same attempt is streaming describes the attempt we
+    // already rendered under provisional ids. Reuse those ids (and increment
+    // nothing) so the baseline and every later frame upsert the existing rows;
+    // fresh ids would leave the earlier partial row beside the new one forever.
+    const existing = this.live;
+    const reuse = existing !== null && existing.attemptId === a.attemptId;
+    if (!reuse) this.counter += 1;
+    const textId = reuse ? existing.textId : `msg-live-${this.counter}`;
+    const reasoningId = reuse ? existing.reasoningId : `reasoning-live-${this.counter}`;
     this.live = {
       attemptId: a.attemptId,
       startedAfterSeq: typeof a.startedAfterSeq === "number" ? a.startedAfterSeq : 0,
       turn: a.turn,
       nextIndex,
       broken: false,
-      textId: `msg-live-${this.counter}`,
-      reasoningId: `reasoning-live-${this.counter}`,
+      textId,
+      reasoningId,
       text: expanded.text,
       reasoning: expanded.reasoning,
       settled: null,
     };
+    const live = this.live;
     const items: ProviderTimelineItem[] = [];
-    if (expanded.text !== "") items.push(assistantMessageItem(this.live.textId, expanded.text));
+    if (expanded.text !== "") items.push(assistantMessageItem(live.textId, expanded.text));
     if (expanded.reasoning !== "") {
-      items.push(reasoningItem(this.live.reasoningId, expanded.reasoning));
+      items.push(reasoningItem(live.reasoningId, expanded.reasoning));
     }
     return items;
   }
