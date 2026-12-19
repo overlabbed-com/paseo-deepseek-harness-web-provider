@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -245,6 +245,7 @@ live("0.3.0 capability probe", () => {
       }
       console.log("PROBE TALLY " + JSON.stringify(counts));
 
+      await mkdir(path.dirname(RESULTS), { recursive: true });
       await writeFile(
         RESULTS,
         JSON.stringify(

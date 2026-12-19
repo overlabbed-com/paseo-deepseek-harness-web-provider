@@ -170,7 +170,8 @@ live("dsh-web live", () => {
     async () => {
       const config = await wait((event) => event.type === "session.config");
       if (config.type !== "session.config") throw new Error("config missing");
-      const target = config.config.modes.find((mode) => mode.id !== config.config.mode);
+      const original = config.config.mode;
+      const target = config.config.modes.find((mode) => mode.id !== original);
       if (target === undefined) throw new Error("the host offers only one preset");
       await send({
         type: "session.configure",
@@ -180,6 +181,19 @@ live("dsh-web live", () => {
       });
       await wait((event) => event.type === "session.config" && event.config.mode === target.id);
       console.log(`PASS check=preset-switch :: ${target.id}`);
+      // Lightweight presets (chat, minimal on 0.3.0-rc.4) do not expose the
+      // native /plan command. Switch back to the opened preset so the command
+      // plane tests run where /plan is actually offered.
+      if (original !== undefined && original !== target.id) {
+        await send({
+          type: "session.configure",
+          requestId: "preset-restore",
+          sessionId: "live-1",
+          changes: { mode: original },
+        });
+        await wait((event) => event.type === "session.config" && event.config.mode === original);
+        console.log(`PASS check=preset-restore :: ${original}`);
+      }
     },
     TIMEOUT,
   );
@@ -234,12 +248,18 @@ live("dsh-web live", () => {
           input: { type: "command", name: "goal", arguments: "live contract objective" },
         },
       });
-      const notice = await wait(
-        (event) => event.type === "session.notice" && event.notice.title === "Goal (active)",
+      const created = await wait(
+        (event) =>
+          event.type === "timeline.item" &&
+          event.item.type === "notification" &&
+          typeof event.item.message === "string" &&
+          event.item.message.includes("Goal created") &&
+          event.item.message.includes("live contract objective"),
       );
-      if (notice.type !== "session.notice") throw new Error("goal notice missing");
-      expect(notice.notice.description).toBe("live contract objective");
-      console.log("PASS check=goal :: goal (active) created");
+      if (created.type !== "timeline.item" || created.item.type !== "notification") {
+        throw new Error("goal notification missing");
+      }
+      console.log(`PASS check=goal :: ${created.item.message}`);
     },
     TIMEOUT,
   );

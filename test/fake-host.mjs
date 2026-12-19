@@ -1276,7 +1276,17 @@ function dispatchSession(method, request, res, rpcId) {
       // default that is the preset the session selected; FAKE_COMPOSED_PRESET
       // makes it disagree, which is how the provider adopting the host's answer
       // over its own request becomes observable.
-      const composedSession = sessionOf(request.agent ?? request.agentId);
+      // The real 0.3.0 host descriptor names the lookup field `agentId` and
+      // refuses `agent` (measured live on 0.3.0-rc.4).
+      if (request.agent !== undefined) {
+        fail(res, rpcId, "gateway/arguments-invalid", 'missing "agentId"; unexpected "agent"');
+        return;
+      }
+      if (typeof request.agentId !== "string" || request.agentId === "") {
+        fail(res, rpcId, "gateway/arguments-invalid", 'missing "agentId"');
+        return;
+      }
+      const composedSession = sessionOf(request.agentId);
       const override = process.env.FAKE_COMPOSED_PRESET;
       ok(
         res,
