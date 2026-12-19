@@ -2421,7 +2421,7 @@ describe("dsh-web provider: session config contract (PC-08/PC-09/PC-11)", () => 
   it("prepends the systemPrompt to the first prompt and never sends it on session/create (PC-11)", async () => {
     const h = await harness();
     await openWithConfig(h, "prompted", { systemPrompt: "You are a test agent." });
-    await h.prompt("summarize the diff", "prompted");
+    const clientMessageId = await h.prompt("summarize the diff", "prompted");
     const requests = await recordedRequests(h.cwd);
     const created = requests.find((r) => r.method === "session/create");
     expect(created).toBeDefined();
@@ -2439,6 +2439,18 @@ describe("dsh-web provider: session config contract (PC-08/PC-09/PC-11)", () => 
     expect((sent?.text as string).startsWith("You are a test agent.\n\nsummarize the diff")).toBe(
       true,
     );
+    // The model receives the instructions, but Paseo's transcript shows only
+    // what the user typed — never the synthetic system-prompt prefix.
+    const user = await h.wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "user_message" &&
+        event.item.clientMessageId === clientMessageId,
+    );
+    if (user.type !== "timeline.item" || user.item.type !== "user_message") {
+      throw new Error("user message missing");
+    }
+    expect(user.item.text).toBe("summarize the diff");
   }, 20_000);
 });
 

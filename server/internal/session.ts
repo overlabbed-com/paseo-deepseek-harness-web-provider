@@ -456,6 +456,13 @@ export class Session {
    */
   /** Standing instructions carried into the first prompt (PC-11 prepend channel). */
   private systemPromptPrefix: string | undefined;
+  /**
+   * The same standing instructions retained for timeline projection. The send
+   * path clears systemPromptPrefix after the first prompt; the first user/message
+   * event arrives later (and replays on reopen), so hiding the synthetic prefix
+   * from the Paseo transcript needs a copy that outlives the one-shot send.
+   */
+  private injectedSystemPrompt: string | undefined;
   private flowlyPrefix: string | undefined;
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   /**
@@ -854,6 +861,7 @@ export class Session {
     const systemPrompt = this.config.systemPrompt;
     if (typeof systemPrompt === "string" && systemPrompt.trim() !== "") {
       this.systemPromptPrefix = systemPrompt.trim();
+      this.injectedSystemPrompt = this.systemPromptPrefix;
     }
     if (this.config.toolPolicy !== undefined) {
       this.options.emit({
@@ -2087,7 +2095,9 @@ export class Session {
     // Injected context (runtime snapshot, skills, time) is a user/message too;
     // only the human's own prompt is a transcript entry.
     if (source?.kind !== "user") return;
-    const text = textOf(data.content);
+    const rawText = textOf(data.content);
+    if (rawText === null) return;
+    const text = stripInjectedSystemPrompt(rawText, this.injectedSystemPrompt);
     if (text === null) return;
     const clientMessageId =
       typeof source.rpcId === "string" ? source.rpcId : `msg-${String(event.seq)}`;
@@ -3571,6 +3581,24 @@ function textOf(content: unknown): string | null {
   }
   const text = parts.join("");
   return text.trim().length === 0 ? null : text;
+}
+
+/**
+ * DSH has no create-time system-prompt field, so the provider prepends Paseo's
+ * systemPrompt to the first prompt's text (PC-11). That text is still stored in
+ * DSH's user/message event, but it is instructions, not something the user
+ * wrote. Hide the synthetic prefix when projecting the event back to Paseo.
+ */
+export function stripInjectedSystemPrompt(
+  text: string,
+  prefix: string | undefined,
+): string | null {
+  if (prefix === undefined || prefix === "" || !text.startsWith(prefix)) return text;
+  if (text === prefix) return null;
+  const separator = `${prefix}\n\n`;
+  if (!text.startsWith(separator)) return text;
+  const body = text.slice(separator.length);
+  return body.trim() === "" ? null : body;
 }
 
 /** One actionCards proposal, shape-checked against the projection schema. */
