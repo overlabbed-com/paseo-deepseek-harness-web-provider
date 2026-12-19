@@ -2094,6 +2094,20 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     });
   });
 
+  it("never returns an archived session from picker search", async () => {
+    const { send, wait } = await harness();
+    await send({ type: "sessions", requestId: "search-archived", query: "deploy" });
+    const event = await wait(
+      (event) => event.type === "sessions" && event.requestId === "search-archived",
+    );
+    if (event.type !== "sessions") throw new Error("wrong event");
+    const ids = event.sessions.map(
+      (session) => (session.persistence.data as { sessionId?: unknown }).sessionId,
+    );
+    expect(ids).toContain("session-alpha");
+    expect(ids).not.toContain("session-archived");
+  });
+
   it("falls back to title matching when the host disables session/search", async () => {
     const { send, wait } = await harness({ env: { DSH_FAKE_FAIL_ENDPOINTS: "session/search" } });
     await send({ type: "sessions", requestId: "search-2", query: "migration" });

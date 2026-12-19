@@ -809,12 +809,13 @@ function createConnection(
           throw new DshError("session/list returned no items", "LIST_MALFORMED");
         }
         const archived = await archivedSessionIds(started.wire);
-        let summaries = rows
-          .filter((row) => !archived.has(row.sessionId as string))
-          .map((row) => summarizeRow(row));
+        // Keep the visible-row list separate: searchSummaries maps matches
+        // back through it, so an archived row can never reappear via search.
+        const visibleRows = rows.filter((row) => !archived.has(row.sessionId as string));
+        let summaries = visibleRows.map((row) => summarizeRow(row));
         const query = typeof input.query === "string" ? input.query : undefined;
         if (query !== undefined && query !== "") {
-          summaries = await searchSummaries(started.wire, summaries, rows, query);
+          summaries = await searchSummaries(started.wire, summaries, visibleRows, query);
         }
         if (typeof input.cwd === "string" && input.cwd !== "") {
           summaries = summaries.filter((summary) => summary.cwd === input.cwd);
@@ -1324,7 +1325,7 @@ async function searchSummaries(
     for (const item of items) {
       if (typeof item.sessionId !== "string") continue;
       const row = byId.get(item.sessionId);
-      if (row === undefined) continue; // archived or cwd-less: not offered
+      if (row === undefined) continue; // archived, cwd-less or unknown: not offered
       matched.push(
         summarizeRow(row, typeof item.snippet === "string" ? item.snippet : undefined),
       );

@@ -225,6 +225,9 @@ const archivedIds = new Set(["session-archived"]);
 const SEARCH_INDEX = new Map([
   ["session-alpha", "the deploy pipeline ships nightly"],
   ["session-beta", "migrate the registry before Friday"],
+  // Archived content matches search too — the provider must filter it after
+  // the host answers (audit finding 9).
+  ["session-archived", "archived deploy notes that must stay hidden"],
 ]);
 
 function sessionOf(id) {
