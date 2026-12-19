@@ -15,6 +15,7 @@
 const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const IDENT = /[A-Za-z_$][\w$]*/y;
 
+/** @param {string} text @param {number} [start] @returns {any} */
 export function parseObjectLiteral(text, start = 0) {
   return parseValue(text, skipWs(text, start)).value;
 }

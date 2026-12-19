@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { AssistantStreamFold, expandBaselineStream } from "./assistant-stream.js";
 
 /** A chunk frame the way the wire carries it. */
-function chunk(index: number, c: unknown): unknown {
+function chunk(index: number, c: unknown): Record<string, any> {
   return { type: "chunk", attemptId: "a1", revision: 0, index, time: 0, chunk: c };
 }
 
@@ -120,6 +120,46 @@ describe("assistant stream fold", () => {
       chunk: { type: "text-delta", index: 3, text: "!" },
     });
     expect(next[0]).toMatchObject({ type: "assistant_message", text: "hello world!" });
+  });
+
+  it("reuses the live attempt's ids when a reconnect baseline describes the same attempt", () => {
+    const fold = new AssistantStreamFold();
+    fold.start({ type: "start", attemptId: "a1", startedAfterSeq: 0, turn: 1, step: 1 });
+    const before = fold.chunk(chunk(0, { type: "text-delta", index: 0, text: "hel" }));
+    const baseline = fold.adoptBaseline({
+      attemptId: "a1",
+      startedAfterSeq: 0,
+      turn: 1,
+      nextIndex: 1,
+      stream: [{ type: "chunk", time: 0, chunk: { type: "text-delta", text: "hel" } }],
+    });
+    expect(baseline).toHaveLength(1);
+    expect(baseline[0]).toMatchObject({ type: "assistant_message", id: before[0]?.id, text: "hel" });
+    const next = fold.chunk({
+      type: "chunk",
+      attemptId: "a1",
+      revision: 0,
+      index: 1,
+      time: 0,
+      chunk: { type: "text-delta", index: 1, text: "lo" },
+    });
+    expect(next[0]).toMatchObject({ id: before[0]?.id, text: "hello" });
+  });
+
+  it("settles a matching unresolved live attempt during replay and remembers the mapping", () => {
+    const fold = new AssistantStreamFold();
+    fold.start({ type: "start", attemptId: "a1", startedAfterSeq: 0, turn: 3, step: 1 });
+    const before = fold.chunk(chunk(0, { type: "text-delta", index: 0, text: "par" }));
+    const ids = fold.idsForDurable(9, { turn: 3 }, true);
+    expect(ids).not.toBeNull();
+    expect(before[0]).toMatchObject({ id: ids?.textId });
+    expect(fold.active).toBe(false);
+    // A second replay of the same durable message upserts the same ids.
+    expect(fold.idsForDurable(9, { turn: 3 }, true)).toEqual(ids);
+    // A durable message from another turn never settles a live attempt.
+    fold.start({ type: "start", attemptId: "a2", startedAfterSeq: 10, turn: 4, step: 1 });
+    expect(fold.idsForDurable(11, { turn: 3 }, true)).toBeNull();
+    expect(fold.active).toBe(true);
   });
 
   it("expands a baseline up to nextIndex members only", () => {

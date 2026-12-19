@@ -20,6 +20,13 @@ import { actActionCard, fetchAttachment } from "./internal/surface-registry.js";
 import { encodeContent } from "./internal/prompt.js";
 
 const fake = fileURLToPath(new URL("../test/fake-host.mjs", import.meta.url));
+
+/**
+ * Test-side view of provider events. Every event still passes through
+ * ProviderEventSchema.parse at runtime (harness and rawSession below); typing
+ * the captured array loosely lets tests read variant fields directly.
+ */
+type TestEvent = Record<string, any>;
 const provider = createDshWebProvider();
 const temporary: string[] = [];
 const connections: ProviderConnection[] = [];
@@ -86,7 +93,7 @@ async function harness(
     launch,
   });
   connections.push(connection);
-  const events: ProviderEvent[] = [];
+  const events: TestEvent[] = [];
   connection.onEvent((event) => {
     // Every event must satisfy the provider wire contract; a bad one kills the
     // daemon's connection, not just the call.
@@ -94,7 +101,7 @@ async function harness(
     events.push(event);
   });
 
-  async function wait(predicate: (event: ProviderEvent) => boolean, timeout = 10_000) {
+  async function wait(predicate: (event: TestEvent) => boolean, timeout = 10_000) {
     const started = Date.now();
     for (;;) {
       const found = events.find(predicate);
@@ -204,7 +211,7 @@ async function rawSession() {
     env: { DSH_HOME: cwd },
   });
   hosts.push(host);
-  const events: ProviderEvent[] = [];
+  const events: TestEvent[] = [];
   const session = new Session({
     id: "raw",
     config: { cwd, env: {}, settings: {}, mcpServers: {}, persist: true },
@@ -224,18 +231,18 @@ async function rawSession() {
 
 /** A config event whose permission preset reads `value`. */
 function permissionPreset(value: string) {
-  return (event: ProviderEvent): boolean =>
+  return (event: TestEvent): boolean =>
     event.type === "session.config" &&
     event.config.settings.some(
-      (setting) => setting.id === "permission_preset" && setting.value === value,
+      (setting: any) => setting.id === "permission_preset" && setting.value === value,
     );
 }
 
 /** A config event whose plan-mode toggle reads `value`. */
 function planToggle(value: boolean) {
-  return (event: ProviderEvent): boolean =>
+  return (event: TestEvent): boolean =>
     event.type === "session.config" &&
-    event.config.settings.some((setting) => setting.id === "plan_mode" && setting.value === value);
+    event.config.settings.some((setting: any) => setting.id === "plan_mode" && setting.value === value);
 }
 
 /** Reads the fake host's request record (one JSON object per line). */
@@ -364,6 +371,33 @@ describe("dsh-web provider", () => {
     await wait((event) => event.type === "session.turn" && event.state === "completed");
   });
 
+  it("does not replace a saved session when session/state fails transiently", async () => {
+    const h = await harness();
+    await h.open(); // puts session-fake-1 on the host
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(h.cwd, "fake-state.json"), JSON.stringify({ error: "carrier" }));
+    await h.request({
+      type: "session.open",
+      requestId: "reopen-carrier-1",
+      sessionId: "keep-saved",
+      history: "skip",
+      config: { cwd: h.cwd, env: {}, settings: {}, mcpServers: {}, persist: true },
+      persistence: { version: 1, data: { sessionId: "session-fake-1" } },
+    });
+    const failed = h.events.find(
+      (event) => event.type === "request.failed" && event.requestId === "reopen-carrier-1",
+    );
+    if (failed?.type !== "request.failed") throw new Error("request.failed missing");
+    expect(failed.error.code).toBe("carrier");
+    expect(failed.error.message).toContain("could not check the saved session");
+    expect(
+      h.events.some((event) => event.type === "session.opened" && event.sessionId === "keep-saved"),
+    ).toBe(false);
+    const requests = await recordedRequests(h.cwd);
+    // Only the first open's create; the transient resume failure created nothing.
+    expect(requests.filter((row) => row.method === "session/create")).toHaveLength(1);
+  }, 20_000);
+
   it("reads the 0.3.0-rc.1 catalog name and falls back to the 0.2.2-rc.5 one", async () => {
     // Both shapes in one test: the installed host answers models/catalog; a
     // rolled-back host answers only session/modelCatalog. The legacy fake also
@@ -372,7 +406,7 @@ describe("dsh-web provider", () => {
     await current.request({ type: "catalog", requestId: "catalog-new" });
     const fresh = current.events.find((event) => event.type === "catalog");
     if (fresh?.type !== "catalog") throw new Error("catalog missing");
-    expect(fresh.catalog.models.map((model) => model.id)).toEqual([
+    expect(fresh.catalog.models.map((model: any) => model.id)).toEqual([
       "fake-provider/fake-model",
       "fake-provider/fake-model-fast",
     ]);
@@ -385,7 +419,7 @@ describe("dsh-web provider", () => {
       await legacy.request({ type: "catalog", requestId: "catalog-legacy" });
       const rolledBack = legacy.events.find((event) => event.type === "catalog");
       if (rolledBack?.type !== "catalog") throw new Error("catalog missing on the fallback");
-      expect(rolledBack.catalog.models.map((model) => model.id)).toEqual([
+      expect(rolledBack.catalog.models.map((model: any) => model.id)).toEqual([
         "fake-provider/fake-model",
         "fake-provider/fake-model-fast",
       ]);
@@ -408,14 +442,14 @@ describe("dsh-web provider", () => {
     await request({ type: "catalog", requestId: "catalog-1" });
     const catalog = events.find((event) => event.type === "catalog");
     if (catalog?.type !== "catalog") throw new Error("catalog missing");
-    expect(catalog.catalog.models.map((model) => model.id)).toEqual([
+    expect(catalog.catalog.models.map((model: any) => model.id)).toEqual([
       "fake-provider/fake-model",
       "fake-provider/fake-model-fast",
     ]);
     expect(catalog.catalog.defaultModel).toBe("fake-provider/fake-model");
-    expect(catalog.catalog.thinkingOptions?.map((option) => option.id)).toEqual(["low", "high"]);
+    expect(catalog.catalog.thinkingOptions?.map((option: any) => option.id)).toEqual(["low", "high"]);
     // The create screen reads modes from the catalog, not only from a session.
-    expect(catalog.catalog.modes.map((mode) => mode.id)).toEqual([
+    expect(catalog.catalog.modes.map((mode: any) => mode.id)).toEqual([
       "standard",
       "ptc",
       "cordis",
@@ -439,7 +473,7 @@ describe("dsh-web provider", () => {
     const commands = events.find((event) => event.type === "session.commands");
     if (commands?.type !== "session.commands") throw new Error("commands missing");
     // The host lists `export`; Paseo cannot present a ZIP download, so it is hidden.
-    expect(commands.commands.map((command) => command.name)).toEqual([
+    expect(commands.commands.map((command: any) => command.name)).toEqual([
       "goal",
       "plan",
       "compact",
@@ -452,7 +486,7 @@ describe("dsh-web provider", () => {
     // The host's presets are the modes; the shipped ones have no published name,
     // so the labels come from the DSH web UI's own mapping (cordis = Creator).
     expect(config.config.mode).toBe("standard");
-    expect(config.config.modes.map((mode) => mode.id)).toEqual([
+    expect(config.config.modes.map((mode: any) => mode.id)).toEqual([
       "standard",
       "ptc",
       "cordis",
@@ -460,7 +494,7 @@ describe("dsh-web provider", () => {
       "dsh-ops",
       "plan",
     ]);
-    expect(config.config.modes.map((mode) => mode.label)).toEqual([
+    expect(config.config.modes.map((mode: any) => mode.label)).toEqual([
       "Standard",
       "PTC",
       "Creator",
@@ -554,7 +588,7 @@ describe("dsh-web provider", () => {
       outputTokens: 7,
     });
     // Running totals: the last emission carries the whole-log cumulative.
-    expect(usages.at(-1).usage).toEqual({
+    expect(usages.at(-1)?.usage).toEqual({
       inputTokens: 22,
       cachedInputTokens: 10,
       outputTokens: 14,
@@ -579,13 +613,13 @@ describe("dsh-web provider", () => {
     // (dsh-session-stats semantics ported server-side): the token/step counts
     // are exact, the wall-time figures are real-clock deltas of the fixture's
     // broadcast sequence rather than the old hand-set constants.
-    const stats0 = rows[0].sessionStats ?? {};
+    const stats0 = (rows[0].sessionStats ?? {}) as Record<string, any>;
     expect(stats0).toMatchObject({ turns: 1, steps: 1, ttftSteps: 1, decodeTokens: 7 });
     expect(stats0.llmMs).toBeGreaterThan(0);
     expect(stats0.ttftMs).toBeGreaterThanOrEqual(0);
     expect(stats0.decodeMs).toBeGreaterThanOrEqual(0);
     expect(stats0.toolMs).toBe(0);
-    const stats1 = rows[1].sessionStats ?? {};
+    const stats1 = (rows[1].sessionStats ?? {}) as Record<string, any>;
     expect(stats1).toMatchObject({ turns: 2, steps: 2, ttftSteps: 2, decodeTokens: 14 });
     expect(rows.some((row) => "costUsd" in row)).toBe(false);
   });
@@ -610,7 +644,7 @@ describe("dsh-web provider", () => {
       cachedInputTokens: 5,
       outputTokens: 7,
     });
-    expect(usages.at(-1).usage).toEqual({
+    expect(usages.at(-1)?.usage).toEqual({
       inputTokens: 22,
       cachedInputTokens: 10,
       outputTokens: 14,
@@ -654,7 +688,7 @@ describe("dsh-web provider", () => {
     }
     // The reopened session's first emission carries the host's whole-log
     // totals (turn one's baseline plus turn two's sample) — not a reset.
-    expect(usages.at(-1).usage).toEqual({
+    expect(usages.at(-1)?.usage).toEqual({
       inputTokens: 22,
       cachedInputTokens: 10,
       outputTokens: 14,
@@ -746,10 +780,10 @@ describe("dsh-web provider", () => {
     await wait(
       (event) =>
         event.type === "session.config" &&
-        event.config.modes.some((entry) => entry.id === "minimal"),
+        event.config.modes.some((entry: any) => entry.id === "minimal"),
     );
     const configs = events.filter(
-      (event): event is Extract<ProviderEvent, { type: "session.config" }> =>
+      (event): event is TestEvent =>
         event.type === "session.config",
     );
     const last = configs[configs.length - 1];
@@ -844,10 +878,10 @@ describe("dsh-web provider", () => {
     });
     await wait(permissionPreset("read-only"));
     const records = await recordedRequests(cwd);
-    const set = records.filter((entry) => entry.method === "permissionPresets/set");
+    const set = records.filter((entry: any) => entry.method === "permissionPresets/set");
     expect(set).toHaveLength(1);
     expect(set[0]).toMatchObject({ preset: "read-only" });
-    expect(records.some((entry) => entry.method === "commands/execute")).toBe(false);
+    expect(records.some((entry: any) => entry.method === "commands/execute")).toBe(false);
   });
 
 
@@ -894,7 +928,7 @@ describe("dsh-web provider", () => {
     );
     if (ask.type !== "session.permission") throw new Error("permission missing");
     expect(ask.request.metadata).toEqual({ planText: "# Plan\nDo the thing." });
-    expect(ask.request.actions?.map((action) => action.id)).toEqual(["implement", "dismiss"]);
+    expect(ask.request.actions?.map((action: any) => action.id)).toEqual(["implement", "dismiss"]);
     await request({
       type: "session.permission",
       sessionId: "s",
@@ -912,7 +946,7 @@ describe("dsh-web provider", () => {
     await open();
     const commands = events.find((event) => event.type === "session.commands");
     if (commands?.type !== "session.commands") throw new Error("commands missing");
-    expect(commands.commands.map((command) => command.name)).toContain("deep-research");
+    expect(commands.commands.map((command: any) => command.name)).toContain("deep-research");
     await send({
       type: "session.prompt",
       sessionId: "s",
@@ -943,7 +977,7 @@ describe("dsh-web provider", () => {
     // The verb mapped: the provider called the host's goals/create, not the
     // free-text command path.
     const requests = await recordedRequests(cwd);
-    const create = requests.find((entry) => entry.method === "goals/create");
+    const create = requests.find((entry: any) => entry.method === "goals/create");
     if (create === undefined) throw new Error("goals/create was never called");
     expect(create.agentId).toBe("session-fake-1");
     expect(create.request).toEqual({ objective: "ship the native provider" });
@@ -1029,10 +1063,10 @@ describe("dsh-web provider", () => {
         event.item.message === "Goal cleared",
     );
     const requests = await recordedRequests(cwd);
-    const methodCalls = requests.filter((entry) =>
+    const methodCalls = requests.filter((entry: any) =>
       String(entry.method).startsWith("goals/"),
     );
-    expect(methodCalls.map((entry) => entry.method)).toEqual([
+    expect(methodCalls.map((entry: any) => entry.method)).toEqual([
       "goals/get",
       "goals/create",
       "goals/edit",
@@ -1042,9 +1076,9 @@ describe("dsh-web provider", () => {
       "goals/clear",
     ]);
     // Every mutating verb carried the compare-and-set ref the provider adopted.
-    const edit = methodCalls.find((entry) => entry.method === "goals/edit");
+    const edit = methodCalls.find((entry: any) => entry.method === "goals/edit");
     expect(edit?.ref).toEqual({ id: expect.any(String), revision: 1 });
-    const pause = methodCalls.find((entry) => entry.method === "goals/pause");
+    const pause = methodCalls.find((entry: any) => entry.method === "goals/pause");
     expect(pause?.ref).toEqual({ id: (edit?.ref as { id: string }).id, revision: 2 });
   });
 
@@ -1155,7 +1189,7 @@ describe("dsh-web provider", () => {
         event.item.message.includes("carry across the reopen"),
     );
     const requests = await recordedRequests(cwd);
-    const pause = requests.find((entry) => entry.method === "goals/pause");
+    const pause = requests.find((entry: any) => entry.method === "goals/pause");
     expect(pause?.ref).toEqual({ id: expect.any(String), revision: 1 });
   });
 
@@ -1219,7 +1253,7 @@ describe("dsh-web provider", () => {
       );
       if (config?.type !== "session.config") throw new Error("config missing");
       // Plan is the provider's own mode and survives; the host's presets do not.
-      expect(config.config.modes.map((mode) => mode.id)).toEqual(["plan"]);
+      expect(config.config.modes.map((mode: any) => mode.id)).toEqual(["plan"]);
       expect(config.config.settings).toEqual([
         expect.objectContaining({ id: "plan_mode" }),
         expect.objectContaining({ id: "agent_team" }),
@@ -1288,7 +1322,7 @@ describe("dsh-web provider: Phase 1 event mapping (D-02/D-10/D-13)", () => {
     await wait((event) => event.type === "session.turn" && event.state === "completed");
     const items = events
       .filter((event) => event.type === "timeline.item" && event.item.type === "compaction")
-      .map((event) => (event as Extract<typeof event, { item: { type: "compaction" } }>).item);
+      .map((event) => event.item);
     // start -> loading, then summary -> completed with the shadowed price; same
     // item id so Paseo updates the row instead of stacking a second one.
     expect(items.map((item) => item.status)).toEqual(["loading", "completed"]);
@@ -1341,14 +1375,14 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     });
     await wait((event) => event.type === "request.completed" && event.requestId === "child-model");
     const records = await recordedRequests(cwd);
-    const viaSubagent = records.filter((entry) => entry.method === "subagents/selectModelByUser");
+    const viaSubagent = records.filter((entry: any) => entry.method === "subagents/selectModelByUser");
     expect(viaSubagent).toHaveLength(1);
     expect(viaSubagent[0]).toMatchObject({
       request: { childSessionId: "session-fake-child-1", model: "fake-model-fast" },
     });
     // And the child was never addressed as a plain Session.
     const plain = records.filter(
-      (entry) =>
+      (entry: any) =>
         entry.method === "session/selectModel" &&
         (entry.request as { sessionId?: string } | undefined)?.sessionId === "session-fake-child-1",
     );
@@ -1413,7 +1447,7 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     // a session/observeProjections stream — the route the real host publishes
     // whole-value projection updates on (session/follow carries none).
     const observeOpens = (await recordedRequests(cwd)).filter(
-      (entry) => entry.method === "session/observeProjections",
+      (entry: any) => entry.method === "session/observeProjections",
     );
     expect(observeOpens.length).toBeGreaterThanOrEqual(2);
     // Issue #64: the child's follow must carry the durable subagent address —
@@ -1421,10 +1455,11 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     // records origin:"subagent" (session/agent-busy), so the fake host now
     // enforces the same rule and this assertion binds the composed address.
     const subFollows = (await recordedRequests(cwd)).filter(
-      (entry) => entry.method === "session/follow" && entry.address?.kind === "subagent",
+      (entry: any) =>
+        entry.method === "session/follow" && entry.address?.kind === "subagent",
     );
     expect(subFollows.length).toBeGreaterThanOrEqual(1);
-    expect(subFollows.at(-1).address).toEqual({
+    expect(subFollows.at(-1)?.address).toEqual({
       kind: "subagent",
       parentSessionId: "session-fake-1",
       childSessionId: "session-fake-child-1",
@@ -1519,11 +1554,11 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
 });
 
 /** A config event whose agent-team toggle reads `value` (D-23a). */
-function teamToggle(event: ProviderEvent, value: boolean): boolean {
+function teamToggle(event: TestEvent, value: boolean): boolean {
   return (
     event.type === "session.config" &&
     event.config.settings.some(
-      (setting) => setting.type === "toggle" && setting.id === "agent_team" && setting.value === value,
+      (setting: any) => setting.type === "toggle" && setting.id === "agent_team" && setting.value === value,
     )
   );
 }
@@ -1582,7 +1617,7 @@ describe("dsh-web provider: surface-aware isolation (S-03)", () => {
     for (;;) {
       try {
         const rows = (await recordedRequests(cwd)).filter(
-          (entry) => entry.method === "host-argv",
+          (entry: any) => entry.method === "host-argv",
         );
         const last = rows.findLast((row) => (row.argv as string[]).includes(profile));
         if (last !== undefined) return last.argv as string[];
@@ -1636,6 +1671,83 @@ describe("dsh-web provider: surface-aware isolation (S-03)", () => {
     expect(offArgv).not.toContain("--patch");
     const on = await openWith(true);
     expect(await hostArgv(on.cwd, "relay")).toContain("--patch");
+  }, 20_000);
+
+  it("keeps the isolation overlay when a custom patch is supplied", async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    let customPatch = "";
+    const h = await harness({
+      beforeConnect: async (dir) => {
+        await writeProfile(dir, "", "web");
+        await writeProfile(dir, "", "relay");
+        customPatch = path.join(dir, "custom.yml");
+        await writeFile(customPatch, "- id: custom-row\n", "utf8");
+      },
+    });
+    await h.open("warm");
+    await h.request({
+      type: "session.close",
+      requestId: "close-custom-patch",
+      sessionId: "warm",
+    });
+    await h.request({
+      type: "session.open",
+      requestId: "iso-custom-patch",
+      sessionId: "iso-custom-patch",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { profile: "relay", patch: customPatch },
+      },
+    });
+    const argv = await hostArgv(h.cwd, "relay");
+    const patches = argv.flatMap((arg, index) =>
+      arg === "--patch" ? [argv[index + 1] ?? ""] : [],
+    );
+    expect(patches).toContain(customPatch);
+    expect(patches).toHaveLength(2);
+    const isolation = patches.find((entry: any) => entry !== customPatch);
+    expect(isolation).toBeDefined();
+    const content = await readFile(isolation as string, "utf8");
+    expect(content).toContain("- id: bridle-plugin");
+    expect(content).toContain("disabled: true");
+  }, 20_000);
+});
+
+describe("dsh-web provider: request isolation (finding 8)", () => {
+  it("runs interrupt immediately while a slow host read is in flight", async () => {
+    const h = await harness({ env: { DSH_FAKE_DELAY_ENDPOINTS: "session/list:1500" } });
+    await h.open();
+    await h.send({ type: "sessions", requestId: "slow-list" });
+    const started = Date.now();
+    await h.send({ type: "session.interrupt", requestId: "quick-interrupt", sessionId: "s" });
+    await h.wait(
+      (event) => event.type === "request.completed" && event.requestId === "quick-interrupt",
+      1_000,
+    );
+    expect(Date.now() - started).toBeLessThan(800);
+    // The slow call is still pending at that point — the interrupt overtook it.
+    expect(
+      h.events.some((event) => event.type === "sessions" && event.requestId === "slow-list"),
+    ).toBe(false);
+    await h.wait(
+      (event) => event.type === "sessions" && event.requestId === "slow-list",
+      5_000,
+    );
+  }, 20_000);
+
+  it("close aborts in-flight host calls instead of waiting for the timeout", async () => {
+    const h = await harness({ env: { DSH_FAKE_DELAY_ENDPOINTS: "session/list:5000" } });
+    await h.open();
+    await h.send({ type: "sessions", requestId: "slow-list-close" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const started = Date.now();
+    await h.connection.close();
+    expect(Date.now() - started).toBeLessThan(1_500);
   }, 20_000);
 });
 
@@ -1728,17 +1840,17 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
           type: "message",
           content: [
             { type: "text", text: "see attachment" },
-            { type: "uploaded_file", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
+            { type: "uploaded_file", id: "upload-1", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
           ],
         },
       },
     });
     await wait((event) => event.type === "session.prompt_result" && event.clientMessageId === clientMessageId);
-    const uploads = (await recordedRequests(cwd)).filter((entry) => entry.method === "fileUploads/upload");
+    const uploads = (await recordedRequests(cwd)).filter((entry: any) => entry.method === "fileUploads/upload");
     expect(uploads).toHaveLength(1);
     expect(uploads[0]?.name).toBe("notes.txt");
-    const receipts = uploads.map((entry) => entry.receiptId);
-    const promptRecord = (await recordedRequests(cwd)).filter((entry) => entry.method === "session/prompt");
+    const receipts = uploads.map((entry: any) => entry.receiptId);
+    const promptRecord = (await recordedRequests(cwd)).filter((entry: any) => entry.method === "session/prompt");
     expect(promptRecord.at(-1)?.fileBlocks).toEqual(receipts);
   });
 
@@ -1757,6 +1869,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
           content: [
             {
               type: "uploaded_file",
+              id: "upload-gone-1",
               fileName: "gone.txt",
               mimeType: "text/plain",
               size: 5,
@@ -1768,8 +1881,8 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     });
     await wait((event) => event.type === "session.prompt_result" && event.clientMessageId === clientMessageId);
     const records = await recordedRequests(cwd);
-    expect(records.filter((entry) => entry.method === "fileUploads/upload")).toHaveLength(0);
-    const promptRecord = records.filter((entry) => entry.method === "session/prompt");
+    expect(records.filter((entry: any) => entry.method === "fileUploads/upload")).toHaveLength(0);
+    const promptRecord = records.filter((entry: any) => entry.method === "session/prompt");
     expect(String(promptRecord.at(-1)?.text)).toContain("gone.txt");
   });
 
@@ -1793,7 +1906,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
           type: "message",
           content: [
             { type: "text", text: "see attachment" },
-            { type: "uploaded_file", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
+            { type: "uploaded_file", id: "upload-1", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
           ],
         },
       },
@@ -1801,7 +1914,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     await wait((event) => event.type === "session.prompt_result" && event.clientMessageId === "upload-probe-1");
     // The probe degraded: the attachment rode as its text description, and the
     // prompt still reached the host (one session/prompt record).
-    let prompts = (await recordedRequests(cwd)).filter((entry) => entry.method === "session/prompt");
+    let prompts = (await recordedRequests(cwd)).filter((entry: any) => entry.method === "session/prompt");
     expect(prompts).toHaveLength(1);
     expect(String(prompts[0]?.text)).toContain("notes.txt");
     // Second attachment: the host has answered gateway/method-unavailable, so
@@ -1816,7 +1929,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
           type: "message",
           content: [
             { type: "text", text: "see attachment" },
-            { type: "uploaded_file", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
+            { type: "uploaded_file", id: "upload-1", fileName: "notes.txt", mimeType: "text/plain", size: 5, path: filePath },
           ],
         },
       },
@@ -1831,7 +1944,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     });
     // And nothing was sent to the host for the refused prompt: the gate fired
     // before the content was encoded (still exactly one session/prompt record).
-    prompts = (await recordedRequests(cwd)).filter((entry) => entry.method === "session/prompt");
+    prompts = (await recordedRequests(cwd)).filter((entry: any) => entry.method === "session/prompt");
     expect(prompts).toHaveLength(1);
   });
 
@@ -1948,12 +2061,12 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     const { send, wait } = await harness();
     await send({ type: "sessions", requestId: "list-1" });
     const event = await wait((event) => event.type === "sessions" && event.requestId === "list-1");
-    const ids = event.sessions.map((session) => session.persistence.data.sessionId);
+    const ids = event.sessions.map((session: any) => session.persistence.data.sessionId);
     // Subagent and cwd-less rows are not importable conversations; the
     // pre-archived fixture row is filtered through the workspace archive set.
     expect(ids).toEqual(["session-active", "session-gamma", "session-beta", "session-alpha"]);
     const alpha = event.sessions.find(
-      (session) => session.persistence.data.sessionId === "session-alpha",
+      (session: any) => session.persistence.data.sessionId === "session-alpha",
     );
     expect(alpha).toMatchObject({
       cwd: "/tmp/alpha",
@@ -1966,7 +2079,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     });
     // An untitled row is still offered, without a title field.
     const gamma = event.sessions.find(
-      (session) => session.persistence.data.sessionId === "session-gamma",
+      (session: any) => session.persistence.data.sessionId === "session-gamma",
     );
     expect(gamma?.title).toBeUndefined();
   });
@@ -1975,7 +2088,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     const { send, wait } = await harness();
     await send({ type: "sessions", requestId: "cwd-1", cwd: "/tmp/alpha", limit: 1 });
     const event = await wait((event) => event.type === "sessions" && event.requestId === "cwd-1");
-    expect(event.sessions.map((session) => session.cwd)).toEqual(["/tmp/alpha"]);
+    expect(event.sessions.map((session: any) => session.cwd)).toEqual(["/tmp/alpha"]);
   });
 
   it("answers a picker query from session/search and rides the snippet as description", async () => {
@@ -1990,11 +2103,25 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     });
   });
 
+  it("never returns an archived session from picker search", async () => {
+    const { send, wait } = await harness();
+    await send({ type: "sessions", requestId: "search-archived", query: "deploy" });
+    const event = await wait(
+      (event) => event.type === "sessions" && event.requestId === "search-archived",
+    );
+    if (event.type !== "sessions") throw new Error("wrong event");
+    const ids = event.sessions.map(
+      (session: any) => (session.persistence.data as { sessionId?: unknown }).sessionId,
+    );
+    expect(ids).toContain("session-alpha");
+    expect(ids).not.toContain("session-archived");
+  });
+
   it("falls back to title matching when the host disables session/search", async () => {
     const { send, wait } = await harness({ env: { DSH_FAKE_FAIL_ENDPOINTS: "session/search" } });
     await send({ type: "sessions", requestId: "search-2", query: "migration" });
     const event = await wait((event) => event.type === "sessions" && event.requestId === "search-2");
-    expect(event.sessions.map((session) => session.title)).toEqual(["Beta migration"]);
+    expect(event.sessions.map((session: any) => session.title)).toEqual(["Beta migration"]);
   });
 
   it("archives and unarchives through the workspace archive set (PC-06/07)", async () => {
@@ -2011,7 +2138,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
       (event) => event.type === "sessions" && event.requestId === "list-after-arch",
     );
     expect(
-      after.sessions.map((session) => session.persistence.data.sessionId),
+      after.sessions.map((session: any) => session.persistence.data.sessionId),
     ).not.toContain("session-beta");
     // …and unarchive restores it.
     await send({
@@ -2025,7 +2152,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
       (event) => event.type === "sessions" && event.requestId === "list-after-unarch",
     );
     expect(
-      restored.sessions.map((session) => session.persistence.data.sessionId),
+      restored.sessions.map((session: any) => session.persistence.data.sessionId),
     ).toContain("session-beta");
   });
 
@@ -2170,8 +2297,8 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
    * instead of for the turn pins the log layout without weakening an assertion.
    */
   async function waitedUserMessage(
-    events: ProviderEvent[],
-    wait: (predicate: (event: ProviderEvent) => boolean) => Promise<ProviderEvent>,
+    events: TestEvent[],
+    wait: (predicate: (event: TestEvent) => boolean) => Promise<TestEvent>,
     needle: string,
   ) {
     await wait(
@@ -2184,9 +2311,9 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
   }
 
   /** The timeline item for the user message whose text contains `needle`. */
-  function userMessage(events: ProviderEvent[], needle: string) {
+  function userMessage(events: TestEvent[], needle: string) {
     const found = events.find(
-      (event): event is Extract<ProviderEvent, { type: "timeline.item" }> =>
+      (event): event is TestEvent =>
         event.type === "timeline.item" &&
         event.item.type === "user_message" &&
         event.item.text.includes(needle),
@@ -2243,12 +2370,12 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
 
     // The provider forked at exactly the token boundary.
     const records = await recordedRequests(cwd);
-    const fork = records.find((entry) => entry.method === "session/fork");
+    const fork = records.find((entry: any) => entry.method === "session/fork");
     expect(fork).toMatchObject({ sessionId: "session-fake-1", atSeq: second.revertToken, childId });
 
     // The conversation continues on the child, not the pre-revert session.
     await prompt("after rewind");
-    const prompts = (await recordedRequests(cwd)).filter((entry) => entry.method === "session/prompt");
+    const prompts = (await recordedRequests(cwd)).filter((entry: any) => entry.method === "session/prompt");
     expect(prompts.at(-1)?.sessionId).toBe(childId);
     // The forked child replays the inherited prefix (seeded follow), so the
     // retained turns re-appear on the timeline with their original ids.
@@ -2314,7 +2441,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
       (event) => event.type === "request.failed" && event.requestId === "revert-bad",
     );
     expect(failed.type === "request.failed" && failed.error.code).toBe("INVALID_REVERT_TOKEN");
-    expect((await recordedRequests(cwd)).some((entry) => entry.method === "session/fork")).toBe(
+    expect((await recordedRequests(cwd)).some((entry: any) => entry.method === "session/fork")).toBe(
       false,
     );
   });
@@ -2479,7 +2606,7 @@ describe("dsh-web provider: Phase 3 small items (D-12/D-21)", () => {
     await open();
     const commands = await wait((event) => event.type === "session.commands");
     if (commands.type !== "session.commands") throw new Error("wrong event");
-    expect(commands.commands.map((command) => command.name)).not.toContain("export");
+    expect(commands.commands.map((command: any) => command.name)).not.toContain("export");
   }, 20_000);
 
   it("maps messageFeedback list/put/delete onto the wire with verdict events (D-21)", async () => {
@@ -2558,7 +2685,7 @@ describe("dsh-web provider: Phase 3 small items (D-12/D-21)", () => {
     // A session the host does not know (nativeId still "") is a
     // session-not-found refusal, surfaced as request.failed — the verdict
     // rides the stranger's own emit, so it shares the event recorder.
-    const recorded = (event: ProviderEvent): void => {
+    const recorded = (event: TestEvent): void => {
       ProviderEventSchema.parse(event);
       events.push(event);
     };
@@ -2850,9 +2977,9 @@ describe("dsh-web provider: Phase 3 plugin timeline (PC-10/D-16/C-03, C-04, D-24
     await open();
     const commands = await wait((event) => event.type === "session.commands");
     if (commands.type !== "session.commands") throw new Error("commands missing");
-    const goal = commands.commands.find((command) => command.name === "goal");
-    const plan = commands.commands.find((command) => command.name === "plan");
-    const compact = commands.commands.find((command) => command.name === "compact");
+    const goal = commands.commands.find((command: any) => command.name === "goal");
+    const plan = commands.commands.find((command: any) => command.name === "plan");
+    const compact = commands.commands.find((command: any) => command.name === "compact");
     // `commands/list` carries input.hint; the provider forwards it as the
     // Paseo argumentHint so the composer shows the argument shape. The popup
     // selects/confirmations are DSH client-plugin territory with no wire
@@ -3175,7 +3302,7 @@ describe("dsh-web provider: the provider-owned inbound seam (D-04/D-07)", () => 
 
   async function settle(
     connection: ProviderConnection,
-    wait: (predicate: (event: ProviderEvent) => boolean) => Promise<ProviderEvent>,
+    wait: (predicate: (event: TestEvent) => boolean) => Promise<TestEvent>,
     input: ProviderInput,
   ) {
     await connection.send(input);
@@ -3255,7 +3382,7 @@ describe("dsh-web provider: the provider-owned inbound seam (D-04/D-07)", () => 
 
 describe("dsh-web provider: Phase 3 background jobs (D-03)", () => {
   /** The job card (synthesized background_job tool_call) for one registry id. */
-  function jobItems(events: ProviderEvent[], jobId: string) {
+  function jobItems(events: TestEvent[], jobId: string) {
     return events.filter(
       (event) =>
         event.type === "timeline.item" &&
@@ -3392,7 +3519,7 @@ describe("dsh-web provider: Phase 3 background jobs (D-03)", () => {
 
 describe("dsh-web provider: forge projection fallback (PR #39 follow-up)", () => {
   /** Distinct forge-record item ids per (provider session, binding url). */
-  function forgeRowsByUrl(events: ProviderEvent[]): Map<string, Set<string>> {
+  function forgeRowsByUrl(events: TestEvent[]): Map<string, Set<string>> {
     const rows = new Map<string, Set<string>>();
     for (const event of events) {
       if (event.type !== "timeline.item" || event.item.type !== "plugin") continue;
@@ -3601,7 +3728,7 @@ describe("dsh-web provider: Phase 3b records (D-23d/D-23e)", () => {
 });
 
 describe("dsh-web provider: D-23a follow-up — team wire events surfaced", () => {
-  const noticeIds = (events: ProviderEvent[]): string[] =>
+  const noticeIds = (events: TestEvent[]): string[] =>
     events
       .filter((event) => event.type === "session.notice")
       .map((event) => (event as { notice: { id: string } }).notice.id);
@@ -3638,7 +3765,7 @@ describe("requested model reaches the session", () => {
     const { open, events, cwd } = await harness();
     await open("s", undefined, { model: "gateway/glm-5.3-flash", thinkingOption: "high" });
     const requests = await recordedRequests(cwd);
-    const select = requests.find((entry) => entry.method === "session/selectModel");
+    const select = requests.find((entry: any) => entry.method === "session/selectModel");
     expect(select).toBeDefined();
     expect(select?.request).toMatchObject({
       provider: "gateway",
@@ -3658,7 +3785,7 @@ describe("requested model reaches the session", () => {
     const { open, cwd } = await harness();
     await open("s");
     const requests = await recordedRequests(cwd);
-    expect(requests.some((entry) => entry.method === "session/selectModel")).toBe(false);
+    expect(requests.some((entry: any) => entry.method === "session/selectModel")).toBe(false);
   });
 });
 
@@ -3674,7 +3801,7 @@ describe("model selection goes through session/selectModel alone", () => {
     const { open, cwd } = await harness();
     await open("s", undefined, { model: "gateway/deepseek-v4.1-flash", thinkingOption: "high" });
     const requests = await recordedRequests(cwd);
-    const methods = requests.map((entry) => entry.method);
+    const methods = requests.map((entry: any) => entry.method);
     // A method the host does not serve must not be attempted at all.
     expect(methods).not.toContain("session/resume");
     const selectAt = methods.indexOf("session/selectModel");
@@ -3708,7 +3835,7 @@ describe("dsh-web provider: the boot-time contract line (PC-17) and the frames c
       // The eager warm already booted the host; the catalog request joins that
       // same single-flight boot, so when it answers the line has been written.
       await request({ type: "catalog", requestId: "boot-line-catalog" });
-      const lines = logged.filter((entry) => entry.includes("inbound contract"));
+      const lines = logged.filter((entry: any) => entry.includes("inbound contract"));
       expect(lines).toHaveLength(1);
       line = lines[0] ?? "";
       // The text and the numbers come from the declaration (internal/inbound.ts);
@@ -3719,7 +3846,7 @@ describe("dsh-web provider: the boot-time contract line (PC-17) and the frames c
       expect(line).toContain(`written against @getpaseo/plugin ${INBOUND_CONTRACT_PLUGIN_VERSION}`);
       expect(line.split("\n")).toHaveLength(1);
       // The installed copy matches the contract here, so this is the info line.
-      expect(warned.filter((entry) => entry.includes("inbound contract"))).toHaveLength(0);
+      expect(warned.filter((entry: any) => entry.includes("inbound contract"))).toHaveLength(0);
     } finally {
       logSpy.mockRestore();
       warnSpy.mockRestore();

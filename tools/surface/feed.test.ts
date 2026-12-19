@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseFeedYaml } from "./lib/feed.mjs";
+import { isSafeFeedVersion, parseFeedYaml, redactCredentials } from "./lib/feed.mjs";
 
 /**
  * Feed-parser tests against the REAL channel body (captured live 2026-11-18,
@@ -44,6 +44,23 @@ describe("parseFeedYaml — live feed shape", () => {
   it("the unfolded url must not contain the folded continuation junk (the regression this guards)", () => {
     expect(feed.url).not.toContain("size:");
     expect(feed.url).not.toContain("sha512");
+  });
+});
+
+describe("watcher safety helpers (finding 19)", () => {
+  it("accepts release versions and rejects path-shaped values", () => {
+    expect(isSafeFeedVersion("0.2.2-rc.3")).toBe(true);
+    expect(isSafeFeedVersion("1.2.3")).toBe(true);
+    expect(isSafeFeedVersion("../../etc/passwd")).toBe(false);
+    expect(isSafeFeedVersion("0.2.2/../../x")).toBe(false);
+    expect(isSafeFeedVersion("")).toBe(false);
+  });
+
+  it("scrubs a token embedded in a URL before logging", () => {
+    const leaked = "fatal: repository 'https://x-access-token:ghs_secret123@github.com/o/r.git' not found";
+    const clean = redactCredentials(leaked);
+    expect(clean).not.toContain("ghs_secret123");
+    expect(clean).toContain("x-access-token:***@github.com/o/r.git");
   });
 });
 

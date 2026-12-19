@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2022", "DOM"],
+    "lib": ["ES2023", "DOM"],
     "jsx": "react-jsx",
     "strict": true,
     "noEmit": true,
@@ -11,26 +11,24 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "useUnknownInCatchVariables": true,
+    "allowJs": true,
+    "checkJs": false,
     "types": ["node"]
   },
-  // The typecheck gate is bootstrapped by the terminal-panel slice: it covers
-  // every source file plus the new panel tests. The pre-existing test files
-  // (provider.test.ts, the live-* probes, internal tests) predate any
-  // typecheck and are excluded until a dedicated typing pass lands.
-  "files": ["server/terminal-panel.test.ts"],
+  // Every source and test file is in scope, including the tools/surface
+  // harness and its JS library (audit finding 18). Test-side event captures
+  // are typed loosely where tests read variant fields directly; every event
+  // still passes ProviderEventSchema.parse at runtime.
   "include": [
     "index.server.ts",
     "index.client.tsx",
     "server/**/*.ts",
+    "client/**/*.ts",
     "client/**/*.tsx",
-    "shared/**/*.ts"
+    "shared/**/*.ts",
+    "tools/**/*.ts",
+    "tools/**/*.mjs",
+    "test/**/*.mjs"
   ],
-  "exclude": [
-    "node_modules",
-    "test",
-    "server/provider.test.ts",
-    "server/live.test.ts",
-    "server/live-*.test.ts",
-    "server/internal/*.test.ts"
-  ]
+  "exclude": ["node_modules"]
 }

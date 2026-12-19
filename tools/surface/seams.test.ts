@@ -17,6 +17,8 @@ describe("scanSeams", () => {
       [
         "const r1 = await wire.call('goals/clear', args);",
         "const h = wire.open('session/follow', args, sink);",
+        "const ev = wire.open('$events', {}, sink);",
+        "const ack = await wire.call('$events/result', args);",
         "switch (event.type) {",
         "  case 'goal/change':",
         "    break;",
@@ -38,7 +40,15 @@ describe("scanSeams", () => {
   it("classifies call/open literals as methods", () => {
     expect(seams.methods["goals/clear"]).toEqual(["server/internal/a.ts", "server/internal/b.ts"]);
     expect(seams.methods["session/follow"]).toEqual(["server/internal/a.ts"]);
-    expect(Object.keys(seams.methods).sort()).toEqual(["goals/clear", "session/follow"]);
+    // `$`-prefixed gateway routes are real edges and must be monitored too.
+    expect(seams.methods["$events"]).toEqual(["server/internal/a.ts"]);
+    expect(seams.methods["$events/result"]).toEqual(["server/internal/a.ts"]);
+    expect(Object.keys(seams.methods).sort()).toEqual([
+      "$events",
+      "$events/result",
+      "goals/clear",
+      "session/follow",
+    ]);
   });
 
   it("classifies case labels as events", () => {

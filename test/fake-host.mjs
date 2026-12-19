@@ -225,6 +225,9 @@ const archivedIds = new Set(["session-archived"]);
 const SEARCH_INDEX = new Map([
   ["session-alpha", "the deploy pipeline ships nightly"],
   ["session-beta", "migrate the registry before Friday"],
+  // Archived content matches search too — the provider must filter it after
+  // the host answers (audit finding 9).
+  ["session-archived", "archived deploy notes that must stay hidden"],
 ]);
 
 function sessionOf(id) {
@@ -679,6 +682,17 @@ const FAIL_ENDPOINTS = (process.env.DSH_FAKE_FAIL_ENDPOINTS ?? "")
   .split(",")
   .filter((entry) => entry !== "");
 
+// Audit test knob (finding 8): hold named endpoints for the given milliseconds
+// so a test can prove interrupts, permission answers and shutdown are not
+// queued behind a slow host call. Format: "session/list:1500,session/search:800".
+const DELAY_ENDPOINTS = new Map(
+  (process.env.DSH_FAKE_DELAY_ENDPOINTS ?? "")
+    .split(",")
+    .map((entry) => entry.split(":"))
+    .filter(([name, ms]) => name !== undefined && name !== "" && Number(ms) > 0)
+    .map(([name, ms]) => [name, Number(ms)]),
+);
+
 // Rollback knob: a pre-0.3.0 host serves the catalog under the old
 // `session/modelCatalog` name only. Default is the installed 0.3.0-rc.1.
 const LEGACY_CATALOG = process.env.DSH_FAKE_LEGACY_CATALOG === "1";
@@ -707,6 +721,8 @@ function broadcastProjection(session, key, val) {
 // the only path and the negative-control test asserts exactly that.
 
 async function dispatch(method, args, res, rpcId) {
+  const delayMs = DELAY_ENDPOINTS.get(method);
+  if (delayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, delayMs));
   if (FAIL_ENDPOINTS.includes(method)) {
     fail(res, rpcId, "gateway/method-unavailable", `${method} is unavailable on this host`);
     return;

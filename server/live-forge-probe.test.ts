@@ -129,7 +129,7 @@ live("dsh web live forge-record probe", () => {
           for (const record of records) {
             if (!isRecord(record)) continue;
             if (isRecord(record.event)) {
-              events.push(record.event as CapturedEvent);
+              events.push(record.event as unknown as CapturedEvent);
             } else if (typeof record.type === "string") {
               events.push({ type: record.type, data: record });
             }
@@ -146,7 +146,7 @@ live("dsh web live forge-record probe", () => {
             }
           }
         } else if (frame.type === "event" && isRecord(frame.event)) {
-          events.push(frame.event as CapturedEvent);
+          events.push(frame.event as unknown as CapturedEvent);
         } else if (frame.type === "projection") {
           if (typeof frame.key === "string") projectionKeys.add(frame.key);
         }

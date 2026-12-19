@@ -30,7 +30,7 @@ import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { normalizeSha512, parseFeedYaml } from './lib/feed.mjs';
+import { isSafeFeedVersion, normalizeSha512, parseFeedYaml, redactCredentials } from './lib/feed.mjs';
 import { buildSnapshotProvenance, latestSnapshot } from './lib/baseline.mjs';
 import {
   createOrReusePullRequest,
@@ -179,6 +179,11 @@ async function main() {
   if (!feed.version || !feed.url || !feed.sha512) {
     throw new Error(`feed parse incomplete: ${JSON.stringify({ ...feed, sha512: feed.sha512 ? '...' : null })}`);
   }
+  if (!isSafeFeedVersion(feed.version)) {
+    // The version becomes a file name under the work dir; reject separators
+    // and traversal instead of letting a malformed feed pick the path.
+    throw new Error(`feed version is not a safe release version: ${JSON.stringify(feed.version)}`);
+  }
 
   await mkdir(surfaceDir, { recursive: true });
   const existing = await readdir(surfaceDir);
@@ -302,24 +307,12 @@ async function main() {
     return;
   }
 
-  // Commit on a branch and open a PR: the GitHub Contents API in the cluster
-  // (no git in the image, REPO_ROOT read-only), gh CLI locally.
-  if (clusterMode && repo && token) {
-    await commitAndPrViaApi({ repo, token, branch, feed, surfaceFile, reportFile, seamsFile: seamsPath, verdict, counts, previousVersion: previous?.version ?? null });
-    return;
-  }
+  // Commit on a branch and open a PR. With GITHUB_TOKEN + GITHUB_REPO use the
+  // GitHub Contents API everywhere (the cluster has no git and a read-only
+  // tree; locally it avoids putting the token in a git argv or a push URL).
+  // Without them, commit on a local branch and push through the gh CLI.
   if (repo && token) {
-    const url = `https://x-access-token:${token}@github.com/${repo}.git`;
-    await exec('git', ['push', url, `refs/heads/${branch}:refs/heads/${branch}`], { cwd: REPO_ROOT });
-    const result = await createOrReusePullRequest({
-      repo,
-      token,
-      branch,
-      title: `surface: DSH ${feed.version} — watch snapshot + diff report`,
-      body: prBody(verdict, counts, previous?.version ?? null),
-    });
-    const pr = result.pr;
-    summary(result.created ? 'pr-opened' : 'pr-exists', { version: feed.version, previousVersion: previous?.version ?? null, counts, added: verdict.endpoints.added.length, removed: verdict.endpoints.removed.length, changed: verdict.endpoints.changed.length, breaking: verdict.breaking.length, prUrl: pr.html_url, prNumber: pr.number });
+    await commitAndPrViaApi({ repo, token, branch, feed, surfaceFile, reportFile, seamsFile: seamsPath, verdict, counts, previousVersion: previous?.version ?? null });
     return;
   }
   const existingPr = await exec(
@@ -332,6 +325,16 @@ async function main() {
     summary('pr-exists', { version: feed.version, previousVersion: previous?.version ?? null, counts, added: verdict.endpoints.added.length, removed: verdict.endpoints.removed.length, changed: verdict.endpoints.changed.length, breaking: verdict.breaking.length, prUrl: existingPrUrl });
     return;
   }
+  // The local gh path writes into the worktree, so create the branch and
+  // commit the three artifacts before pushing it (finding 19: pushing a
+  // never-created branch could not succeed).
+  await exec('git', ['checkout', '-B', branch], { cwd: REPO_ROOT });
+  await exec('git', ['add', surfaceFile, reportFile, seamsPath], { cwd: REPO_ROOT });
+  await exec(
+    'git',
+    ['commit', '-m', `surface: DSH ${feed.version} — watch snapshot + diff report`],
+    { cwd: REPO_ROOT },
+  );
   await exec('git', ['push', '-u', 'origin', branch], { cwd: REPO_ROOT });
   const bodyPath = path.join(workDir, `pr-body-${feed.version}.md`);
   await writeFile(bodyPath, prBody(verdict, counts, previous?.version ?? null));
@@ -343,7 +346,9 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  console.error(`run-watch failed: ${error?.stack ?? error}`);
+  // Never let a credential embedded in a command or URL reach the logs.
+  const detail = redactCredentials(error?.stack ?? error);
+  console.error(`run-watch failed: ${detail}`);
   summary('failed', { error: String(error?.message ?? error).slice(0, 300) });
   process.exit(1);
 }

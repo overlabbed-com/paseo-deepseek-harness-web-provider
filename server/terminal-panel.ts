@@ -78,6 +78,8 @@ interface Attach {
 }
 
 const attaches = new Map<string, Attach>();
+/** Opens currently waiting for their first frame, keyed like `attaches`. */
+const openingAttaches = new Map<string, Promise<Attach>>();
 
 function attachKey(agentId: string, terminalId: string): string {
   return `${agentId}\u0000${terminalId}`;
@@ -88,12 +90,35 @@ export function openAttachCount(): number {
   return attaches.size;
 }
 
-function dropAttach(key: string, failure: DshFailure | undefined): void {
+/**
+ * Stop one attach's stream and forget its buffer. A stale stream's late
+ * end/error carries the attach it belongs to, so it can never delete a newer
+ * attach that has since taken the same key.
+ */
+function dropAttach(key: string, expected?: Attach): void {
   const attach = attaches.get(key);
   if (attach === undefined) return;
+  if (expected !== undefined && attach !== expected) return;
   attaches.delete(key);
-  attach.failure = failure;
   attach.handle.cancel();
+}
+
+/** Detach one terminal (its stream is cancelled; the terminal keeps running on the host). */
+export function dropTerminalAttach(agentId: string, terminalId: string): void {
+  dropAttach(attachKey(agentId, terminalId));
+}
+
+/** Drop every attach belonging to one DSH agent session (session closed / host exited). */
+export function dropTerminalAttachesForAgent(agentId: string): void {
+  const prefix = `${agentId}\u0000`;
+  for (const key of [...attaches.keys()]) {
+    if (key.startsWith(prefix)) dropAttach(key);
+  }
+}
+
+/** Drop every attach owned by this plugin process (connection close / plugin unload). */
+export function clearTerminalAttaches(): void {
+  for (const key of [...attaches.keys()]) dropAttach(key);
 }
 
 interface AttachFrame {
@@ -111,11 +136,12 @@ function isFrame(value: unknown): value is AttachFrame {
  * lands (a refusal surfaces as the rejection, never swallowed). The attach is
  * registered only after the first frame, so a refused open leaves no state.
  */
-async function openAttach(wire: DshWire, agentId: string, terminalId: string): Promise<Attach> {
-  const key = attachKey(agentId, terminalId);
-  const existing = attaches.get(key);
-  if (existing !== undefined) return existing;
-
+async function openAttachOnce(
+  wire: DshWire,
+  agentId: string,
+  terminalId: string,
+  key: string,
+): Promise<Attach> {
   const attach: Attach = {
     handle: undefined as unknown as StreamHandle,
     buffer: new TerminalBuffer(),
@@ -149,6 +175,7 @@ async function openAttach(wire: DshWire, agentId: string, terminalId: string): P
       {
         item: (value) => {
           if (!isFrame(value)) return;
+          if (attach.failure !== undefined) return;
           settle(undefined);
           if (value.type === "snapshot" && typeof value.screen === "string") {
             attach.buffer.replace(value.screen);
@@ -162,28 +189,66 @@ async function openAttach(wire: DshWire, agentId: string, terminalId: string): P
           // only thing the panel reads, so unknown frames are not an error.
         },
         end: () => {
-          settle(undefined);
-          dropAttach(key, {
+          attach.failure = {
             code: "upstream-lost",
             message: "the attach stream ended",
             details: {},
-          });
+          };
+          settle(new DshError(`${attach.failure.code}: ${attach.failure.message}`, attach.failure.code));
+          dropAttach(key, attach);
         },
         error: (failure) => {
+          attach.failure = failure;
           settle(new DshError(`${failure.code}: ${failure.message}`, failure.code));
-          dropAttach(key, failure);
+          dropAttach(key, attach);
         },
       },
     );
   });
+  return firstFrame.then(
+    () => {
+      // The first frame and an end/error can arrive in the same tick. The
+      // promise already resolved from the frame, so check the recorded
+      // failure before registering: a dead stream must never look open.
+      if (attach.failure !== undefined) {
+        attach.handle.cancel();
+        throw new DshError(
+          `${attach.failure.code}: ${attach.failure.message}`,
+          attach.failure.code,
+        );
+      }
+      attaches.set(key, attach);
+      return attach;
+    },
+    (error: unknown) => {
+      attach.handle.cancel();
+      throw error;
+    },
+  );
+}
+
+/**
+ * Open (or reuse) the attach stream for one terminal. Concurrent opens share
+ * one in-flight attempt, so two panels opening the same terminal can never
+ * leak the first stream or race over the map entry.
+ */
+export async function openAttach(
+  wire: DshWire,
+  agentId: string,
+  terminalId: string,
+): Promise<Attach> {
+  const key = attachKey(agentId, terminalId);
+  const existing = attaches.get(key);
+  if (existing !== undefined) return existing;
+  const pending = openingAttaches.get(key);
+  if (pending !== undefined) return pending;
+  const attempt = openAttachOnce(wire, agentId, terminalId, key);
+  openingAttaches.set(key, attempt);
   try {
-    await firstFrame;
-  } catch (error) {
-    attach.handle.cancel();
-    throw error;
+    return await attempt;
+  } finally {
+    if (openingAttaches.get(key) === attempt) openingAttaches.delete(key);
   }
-  attaches.set(key, attach);
-  return attach;
 }
 
 function attachOf(agentId: string, terminalId: string): Attach {
@@ -287,11 +352,11 @@ export function registerTerminalPanelHandlers(server: PluginServerContext): () =
   server.handle(terminalPanelClose, (input) => {
     const agentId = dshAgentIdOf(input.agentId);
     // Detach only: the terminal keeps running on the host.
-    dropAttach(attachKey(agentId, input.terminalId), undefined);
+    dropTerminalAttach(agentId, input.terminalId);
     return { ok: true as const };
   });
 
   return () => {
-    for (const key of [...attaches.keys()]) dropAttach(key, undefined);
+    clearTerminalAttaches();
   };
 }

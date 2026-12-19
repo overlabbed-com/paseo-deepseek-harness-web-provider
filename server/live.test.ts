@@ -36,7 +36,8 @@ const TIMEOUT = 240_000;
 function planToggle(value: boolean) {
   return (event: ProviderEvent): boolean =>
     event.type === "session.config" &&
-    event.config.settings.some((setting) => setting.id === "plan_mode" && setting.value === value);
+    (event.config.settings?.some((setting) => setting.id === "plan_mode" && setting.value === value) ??
+      false);
 }
 
 async function dshBinary(): Promise<string> {
@@ -144,8 +145,8 @@ live("dsh-web live", () => {
       const modes = config.config.modes;
       expect(modes.length).toBeGreaterThan(0);
       expect(modes.map((mode) => mode.id)).toContain("standard");
-      expect(config.config.settings.some((setting) => setting.id === "plan_mode")).toBe(true);
-      const permission = config.config.settings.find(
+      expect(config.config.settings?.some((setting) => setting.id === "plan_mode")).toBe(true);
+      const permission = config.config.settings?.find(
         (setting) => setting.id === "permission_preset",
       );
       expect(permission?.type).toBe("select");
@@ -378,6 +379,7 @@ live("dsh-web live", () => {
           event.sessionId === "flowly-live" &&
           (event.state === "completed" || event.state === "failed" || event.state === "canceled"),
       );
+      if (turn.type !== "session.turn") throw new Error("session.turn missing");
       console.log(`PASS check=flowly-turn :: ${turn.state}`);
 
       // The usage row exists for the finished turn (tokens may be zero),
@@ -451,6 +453,7 @@ live("dsh-web live", () => {
           event.sessionId === "stream-probe" &&
           (event.state === "completed" || event.state === "failed" || event.state === "canceled"),
       );
+      if (turn.type !== "session.turn") throw new Error("session.turn missing");
       // Updates to one streamed assistant row (id msg-live-*): each is one
       // assistant-stream chunk the provider rendered before the settlement.
       const updates = new Map<string, number>();

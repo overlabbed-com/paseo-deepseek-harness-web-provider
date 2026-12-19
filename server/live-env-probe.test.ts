@@ -66,6 +66,7 @@ live("dsh-web live env probe (S-01)", () => {
         `${created.ok ? JSON.stringify(created.value) : JSON.stringify(created.error).slice(0, 300)}`,
     );
     expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.error.message);
     // The create succeeds: env is accepted, not refused. The echoed value is
     // the SessionCreateValue contract (sessionId, optional agentPreset) — no
     // env round-trips, so acceptance here proves nothing about delivery.
@@ -78,6 +79,7 @@ live("dsh-web live env probe (S-01)", () => {
       request: { cwd, env: { [SENTINEL]: MARKER } },
     });
     expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.error.message);
     const sessionId = (created.value as { sessionId: string }).sessionId;
 
     const frames: unknown[] = [];

@@ -111,8 +111,7 @@ def judge(tree: Path, target: Path, test: str, expect: str) -> tuple[str, str]:
             f"test died on signal {signal_name(proc.returncode - SIGNAL_EXIT_FLOOR)} "
             f"(rc={proc.returncode})")
     if proc.returncode == 0:
-        return ("MUTANT-SURVIVED", "test passed with the guard broken") if expect == "kill" \
-            else ("MUTANT-KILLED", "test failed, as --expect survive required")
+        return "MUTANT-SURVIVED", "test passed with the guard broken"
     # A non-zero exit is NOT enough: a suite that cannot collect exits non-zero too, and
     # calling that a kill is the vacuous pass this tool exists to prevent (measured
     # 2026-10-27: a mutant that broke the import gave rc=2 and read as KILLED, and a
@@ -135,8 +134,7 @@ def judge(tree: Path, target: Path, test: str, expect: str) -> tuple[str, str]:
         return "MUTANT-NO-RUN", (
             f"the test command did not run (rc={proc.returncode})"
             + (f": {why.group(0)}" if why else ""))
-    return ("MUTANT-KILLED", f"test failed (rc={proc.returncode})") if expect == "kill" \
-        else ("MUTANT-SURVIVED", f"test failed (rc={proc.returncode}) but --expect survive")
+    return "MUTANT-KILLED", f"test failed (rc={proc.returncode})"
 
 
 def repoint_test_root(tree: Path, target: Path) -> list[str]:
@@ -258,9 +256,14 @@ def selftest() -> int:
               "--test", f"{sys.executable} test_guard.py"], 0, "MUTANT-KILLED"),
             (["--file", str(guard), "--substitute", "return x > 0", "return x > -1",
               "--test", f"{sys.executable} test_guard.py"], 1, "MUTANT-SURVIVED"),
+            # --expect survive: a passing test is the expected outcome (exit 0);
+            # a failing test is a KILLED mutant and violates the expectation.
+            (["--file", str(guard), "--substitute", "return x > 0", "return x > -1",
+              "--test", f"{sys.executable} test_guard.py", "--expect", "survive"], 0,
+             "MUTANT-SURVIVED"),
             (["--file", str(guard), "--substitute", "return x > 0", "return False",
               "--test", f"{sys.executable} test_guard.py", "--expect", "survive"], 1,
-             "MUTANT-SURVIVED"),
+             "MUTANT-KILLED"),
             (["--file", str(guard), "--substitute", "nowhere", "x", "--test", "true"], 2,
              "MUTANT-NO-RUN"),
             (["--file", str(guard), "--substitute", "x", "y", "--test", "true"], 2,
@@ -326,13 +329,19 @@ def main() -> int:
                     if (base / m["file"]).is_file():
                         m["file"] = str(base / m["file"])
                         break
-        rows = [(m["name"], *run_one(m["file"], m["substitute"], m["test"], m["expect"],
-                                     args.keep, m.get("tree"))) for m in mutants]
+        rows = []
+        mismatched = 0
+        for m in mutants:
+            verdict, detail = run_one(m["file"], m["substitute"], m["test"], m["expect"],
+                                      args.keep, m.get("tree"))
+            rows.append((m["name"], verdict, detail))
+            expected = "MUTANT-KILLED" if m["expect"] == "kill" else "MUTANT-SURVIVED"
+            if verdict == "MUTANT-NO-RUN" or verdict != expected:
+                mismatched += 1
         killed = report(rows)
         want = len(mutants) if args.min_killed is None else args.min_killed
         print(f"{killed}/{len(mutants)} mutants killed (minimum {want})")
-        bad = sum(v in ("MUTANT-SURVIVED", "MUTANT-NO-RUN") for _, v, _ in rows)
-        return 1 if bad or killed < want else 0
+        return 1 if mismatched or killed < want else 0
 
     if not (args.file and args.substitute and args.test):
         ap.error("need --file, --substitute OLD NEW and --test (or --suite / --selftest)")
@@ -341,7 +350,8 @@ def main() -> int:
     print(f"{verdict} {detail}")
     if verdict == "MUTANT-NO-RUN":  # the mutant never applied: a refusal, not a verdict
         return 2
-    return 0 if verdict == "MUTANT-KILLED" else 1
+    expected = "MUTANT-KILLED" if args.expect == "kill" else "MUTANT-SURVIVED"
+    return 0 if verdict == expected else 1
 
 
 if __name__ == "__main__":

@@ -281,7 +281,7 @@ const SCHEMAS: ReadonlyMap<string, z.ZodType> = new Map(
  * host refusal about something else. A verb routed without a contract fails
  * closed rather than passing unvalidated.
  */
-export function assertInbound(input: { type: string }): void {
+export function assertInbound<T extends { type: string }>(input: T): void {
   const contract = INBOUND_CONTRACTS.get(input.type);
   const schema = SCHEMAS.get(input.type);
   if (contract === undefined || schema === undefined) {

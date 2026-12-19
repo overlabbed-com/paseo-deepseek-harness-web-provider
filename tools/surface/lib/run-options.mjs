@@ -4,6 +4,8 @@ const FALSE_VALUES = new Set(["", "0", "false", "no", "off"]);
 /**
  * Parse the watcher's DRY_RUN env contract. The ConfigMap uses "true"/"false";
  * an unrecognised value fails closed rather than silently leaving live PRs on.
+ * @param {unknown} value
+ * @returns {boolean}
  */
 export function resolveDryRun(value) {
   if (value === undefined || value === null) return false;
@@ -15,6 +17,7 @@ export function resolveDryRun(value) {
   );
 }
 
+/** @param {string[]} argv @returns {Record<string, any>} */
 export function parseRunArgs(argv) {
   const args = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -31,6 +34,10 @@ export function parseRunArgs(argv) {
 /**
  * Resolve the CLI and the cluster ConfigMap into one dry-run decision. The CLI
  * flag can only turn dry-run on; DRY_RUN=false cannot turn it back off.
+ */
+/**
+ * @param {{argv?: string[], env?: Record<string, string | undefined>}} [options]
+ * @returns {Record<string, any>}
  */
 export function resolveRunOptions({ argv = [], env = {} } = {}) {
   const args = parseRunArgs(argv);

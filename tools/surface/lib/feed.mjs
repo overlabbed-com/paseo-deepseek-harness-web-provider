@@ -72,3 +72,16 @@ export function normalizeSha512(value) {
   if (/^[0-9a-f]{128}$/i.test(value)) return value.toLowerCase();
   return Buffer.from(value, 'base64').toString('hex');
 }
+
+/** True when a feed version is a plain release version safe to use as a file name. */
+export function isSafeFeedVersion(version) {
+  return (
+    typeof version === 'string' &&
+    /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)
+  );
+}
+
+/** Scrub credentials embedded in GitHub URLs before an error reaches a log. */
+export function redactCredentials(text) {
+  return String(text).replace(/x-access-token:[^@\s]+@/g, 'x-access-token:***@');
+}

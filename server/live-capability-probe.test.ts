@@ -75,6 +75,7 @@ interface Answer {
     | "streamed"
     | "stream-empty"
     | "stream-error"
+    | "streaming"
     | "error";
   detail: string;
   /** For an answered method: what the host actually said, truncated for the record. */

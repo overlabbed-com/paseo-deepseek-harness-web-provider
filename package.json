@@ -15,6 +15,7 @@
     "shared/"
   ],
   "devDependencies": {
+    "@electron/asar": "^4.3.2",
     "@getpaseo/plugin": "^0.16.0",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^22.12.0",
@@ -23,12 +24,13 @@
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
     "vitest": "^5.0.5",
+    "yauzl": "^3.4.0",
     "zod": "^4.4.3"
   },
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "test:live": "DSH_WEB_LIVE=1 vitest run server/live.test.ts server/live-v1-probe.test.ts",
+    "test:live": "DSH_WEB_LIVE=1 DSH_WEB_LIVE_RESCUE=1 vitest run server/live*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "license": "MIT",
@@ -40,9 +42,5 @@
   "homepage": "https://github.com/overlabbed-com/paseo-deepseek-harness-web-provider#readme",
   "bugs": {
     "url": "https://github.com/overlabbed-com/paseo-deepseek-harness-web-provider/issues"
-  },
-  "dependencies": {
-    "@electron/asar": "^4.3.2",
-    "yauzl": "^3.4.0"
   }
 }

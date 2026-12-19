@@ -35,7 +35,7 @@ import {
 import { encodeContent } from "./prompt.js";
 import { AssistantStreamFold } from "./assistant-stream.js";
 import { actionCardFrameIssue } from "./frames.js";
-import { followJob, isJobRow, jobRows, type JobRow } from "./jobs.js";
+import { appendBoundedTail, followJob, isJobRow, jobRows, type JobRow } from "./jobs.js";
 import {
   actionCardItem,
   assistantMessageItem,
@@ -52,7 +52,13 @@ import {
   type ToolCallItem,
   type ToolRecord,
 } from "./timeline.js";
-import { DshError, type DshResult, type DshWire, type StreamHandle } from "./wire.js";
+import {
+  DshError,
+  type DshFailure,
+  type DshResult,
+  type DshWire,
+  type StreamHandle,
+} from "./wire.js";
 
 /**
  * One Paseo session backed by one DSH session in the owned `dsh web` host.
@@ -223,6 +229,22 @@ const PERMISSION_SETTING_ID = "permission_preset";
 /** The Paseo settings id for DSH's Agent Teams mode (D-23a, agentTeams/setEnabled). */
 const AGENT_TEAM_SETTING_ID = "agent_team";
 const INTERRUPT_SETTLE_MS = 10_000;
+/** Capped exponential backoff for streams that fail for a non-transient reason. */
+const STREAM_RETRY_BASE_MS = 1_000;
+const STREAM_RETRY_MAX_MS = 30_000;
+const STREAM_RETRY_MAX_ATTEMPTS = 5;
+/**
+ * Refusal codes that mean the host genuinely does not know a persisted session.
+ * Any other failure of `session/state` (timeout, carrier error, 5xx) is
+ * transient and must fail the open, never fall through to `session/create`
+ * under the same id: that can replace the saved conversation the user asked
+ * to reopen with an empty one.
+ */
+const RESUME_NOT_FOUND_CODES = new Set([
+  "session/unknown",
+  "session/not-found",
+  "session-not-found",
+]);
 /**
  * Commands Paseo cannot present as a result (a ZIP download); the host still
  * lists them. D-12 measured the hiding reason against the installed 0.2.2-rc.3
@@ -546,6 +568,15 @@ export class Session {
     resolve: (snapshot: FollowSnapshot) => void;
     reject: (error: Error) => void;
   }> = [];
+  /**
+   * Finding 6: from the start of the open handshake's follow stream until
+   * `open()` has replayed its snapshot, live frames are queued here in arrival
+   * order. The snapshot is a point-in-time baseline; a live turn/end processed
+   * before its history is replayed would see no current turn and be dropped,
+   * after which replay would resurrect a turn whose end already arrived.
+   */
+  private followBuffering = false;
+  private readonly bufferedFollowFrames: unknown[] = [];
   private interruptTimer: NodeJS.Timeout | undefined;
   /**
    * D-01: the client-side fold joining assistant-stream frames onto the
@@ -554,6 +585,11 @@ export class Session {
    */
   private readonly streamFold = new AssistantStreamFold();
   private assistantStreamWanted = true;
+  /** Consecutive non-transient follow/projection failures and their retry timers. */
+  private followRetryAttempt = 0;
+  private followRetryTimer: NodeJS.Timeout | undefined;
+  private projectionRetryAttempt = 0;
+  private projectionRetryTimer: NodeJS.Timeout | undefined;
 
   constructor(options: SessionOptions) {
     this.options = options;
@@ -596,9 +632,14 @@ export class Session {
       });
       if (state.ok) {
         nativeId = adopted;
-      } else {
+      } else if (RESUME_NOT_FOUND_CODES.has(state.error.code)) {
         console.warn(
           `[dsh-web] session ${adopted} is unknown to the host (${state.error.code}); opening a fresh session`,
+        );
+      } else {
+        throw new DshError(
+          `dsh could not check the saved session ${adopted}: ${state.error.message}`,
+          state.error.code,
         );
       }
     }
@@ -660,6 +701,7 @@ export class Session {
     // D-10: the follow snapshot lands before `session.opened` so a reopened
     // session's title projection rides the opened event. The open flow already
     // awaited the snapshot; Paseo keys its UI on session.ready, not on opened.
+    this.followBuffering = true;
     const snapshot = await this.startFollow();
     if (this.options.subagent !== undefined) {
       // PC-05/D-05: the child announces its parent linkage BEFORE adopting its
@@ -686,6 +728,7 @@ export class Session {
       if (history === "replay") this.replay(snapshot);
       this.replayDone = true;
       this.opened = true;
+      this.flushBufferedFollowFrames();
       this.options.emit({ type: "session.ready", sessionId: this.options.id });
       return;
     }
@@ -744,6 +787,7 @@ export class Session {
     if (history === "replay") this.replay(snapshot);
     this.replayDone = true;
     this.opened = true;
+    this.flushBufferedFollowFrames();
     // D-03: the live-job roster seeds the timeline after replay — jobs the
     // log's registered events did not card (unowned rows) appear here.
     void this.seedJobs();
@@ -827,12 +871,15 @@ export class Session {
 
   async interrupt(): Promise<void> {
     if (this.closed) return;
+    // Capture the turn before awaiting the cancel reply: the host may abort
+    // this turn and start the next queued one before the reply is processed.
+    // The fallback timer must only ever target the turn captured here.
+    const turn = this.currentTurn;
     const result = await this.options.wire.call("session/cancel", {
       request: { sessionId: this.nativeId },
     });
     if (!result.ok) throw new DshError(result.error.message, result.error.code);
-    const turn = this.currentTurn;
-    if (turn === null) return;
+    if (turn === null || this.currentTurn?.id !== turn.id) return;
     // A host that acknowledges the cancel but never closes the turn would leave
     // the daemon waiting forever; settle it ourselves after a bounded grace.
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
@@ -1022,6 +1069,14 @@ export class Session {
     // in-flight attempt.
     this.follow?.cancel();
     this.follow = null;
+    // The projection stream carries the old session id, so it must be torn
+    // down too: left non-null, openProjectionStream() below would return early
+    // and the forked child would never get a projection stream of its own.
+    this.projections?.cancel();
+    this.projections = null;
+    this.sawProjectionFrame = false;
+    this.lastSubagentTiming = undefined;
+    this.clearStreamRetries();
     this.streamFold.discardLive();
     this.pendingTurns.length = 0;
     this.currentTurn = null;
@@ -1050,6 +1105,8 @@ export class Session {
     this.follow = null;
     this.projections?.cancel();
     this.projections = null;
+    this.dropBufferedFollowFrames();
+    this.clearStreamRetries();
     this.options.emit({ type: "session.closed", sessionId: this.options.id });
     this.options.onClosed();
   }
@@ -1061,6 +1118,8 @@ export class Session {
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
     this.projections?.cancel();
     this.projections = null;
+    this.dropBufferedFollowFrames();
+    this.clearStreamRetries();
     this.options.emit({
       type: "session.runtime_failed",
       sessionId: this.options.id,
@@ -1168,6 +1227,7 @@ export class Session {
     const prefix = [this.systemPromptPrefix, this.flowlyPrefix]
       .filter((entry): entry is string => typeof entry === "string")
       .join("\n\n");
+    let appliedPrefix = false;
     if (prefix !== "") {
       const firstText = content.findIndex((block) => block.type === "text");
       if (firstText !== -1) {
@@ -1176,8 +1236,7 @@ export class Session {
           type: "text",
           text: `${prefix}\n\n${block.text}`,
         };
-        this.systemPromptPrefix = undefined;
-        this.flowlyPrefix = undefined;
+        appliedPrefix = true;
       }
     }
     if (prompt.outputSchema !== undefined) {
@@ -1215,6 +1274,12 @@ export class Session {
       if (!steering) this.forgetPendingTurn(turnId);
       this.failPrompt(prompt.clientMessageId, result.error.message, result.error.code);
       return;
+    }
+    if (appliedPrefix) {
+      // The standing instructions rode the prompt the host accepted; clear
+      // them only now so a refused first prompt leaves them pending for retry.
+      this.systemPromptPrefix = undefined;
+      this.flowlyPrefix = undefined;
     }
     this.options.emit({
       type: "session.prompt_result",
@@ -1440,7 +1505,24 @@ export class Session {
     return snapshot;
   }
 
+  /** Apply the live frames that arrived while the snapshot was being replayed. */
+  private flushBufferedFollowFrames(): void {
+    this.followBuffering = false;
+    while (this.bufferedFollowFrames.length > 0) {
+      this.acceptFrame(this.bufferedFollowFrames.shift());
+    }
+  }
+
+  private dropBufferedFollowFrames(): void {
+    this.followBuffering = false;
+    this.bufferedFollowFrames.length = 0;
+  }
+
   private openFollowStream(): void {
+    if (this.followRetryTimer !== undefined) {
+      clearTimeout(this.followRetryTimer);
+      this.followRetryTimer = undefined;
+    }
     // D-01: ask for the process-local assistant presentation frames so text
     // and reasoning render token-by-token. The flag is optional on the wire
     // (SessionFollowRequest.assistantStream?: true); a host that rejects the
@@ -1474,7 +1556,19 @@ export class Session {
         },
         end: () => {
           this.follow = null;
-          if (!this.closed) this.reopenFollow();
+          if (this.closed) return;
+          if (!this.opened) {
+            const waiter = this.snapshotWaiters.shift();
+            waiter?.reject(
+              new DshError("dsh ended the follow stream before its snapshot", "stream-ended"),
+            );
+            return;
+          }
+          this.scheduleFollowRetry({
+            code: "stream-ended",
+            message: "dsh ended the follow stream",
+            details: {},
+          });
         },
         error: (error) => {
           this.follow = null;
@@ -1489,26 +1583,103 @@ export class Session {
           if (!this.opened) {
             const waiter = this.snapshotWaiters.shift();
             waiter?.reject(new DshError(error.message, error.code));
+            return;
           }
           if (this.closed) return;
           if (error.code === "upstream-lost") {
             this.reopenFollow();
             return;
           }
-          this.options.emit({
-            type: "session.notice",
-            sessionId: this.options.id,
-            notice: {
-              id: `follow-${randomUUID()}`,
-              severity: "warning",
-              title: "Lost the DSH session stream",
-              description: error.message,
-            },
-          });
-          this.reopenFollow();
+          this.scheduleFollowRetry(error);
         },
       },
     );
+  }
+
+  /** A frame arrived on the follow stream: it is healthy, reset the failure run. */
+  private noteFollowHealthy(): void {
+    this.followRetryAttempt = 0;
+    if (this.followRetryTimer !== undefined) {
+      clearTimeout(this.followRetryTimer);
+      this.followRetryTimer = undefined;
+    }
+  }
+
+  private clearStreamRetries(): void {
+    this.noteFollowHealthy();
+    this.projectionRetryAttempt = 0;
+    if (this.projectionRetryTimer !== undefined) {
+      clearTimeout(this.projectionRetryTimer);
+      this.projectionRetryTimer = undefined;
+    }
+  }
+
+  private streamRetryDelay(attempt: number): number {
+    return Math.min(
+      STREAM_RETRY_MAX_MS,
+      STREAM_RETRY_BASE_MS * 2 ** (Math.max(1, attempt) - 1),
+    );
+  }
+
+  /**
+   * Reopen a follow stream after a non-transient refusal (unsupported stream,
+   * wrong address, clean close) on capped exponential backoff. Reopening
+   * immediately on a connected mux turned one bad request into a hot loop of
+   * failed opens (finding 12). The warning notice is emitted once per run.
+   */
+  private scheduleFollowRetry(error: DshFailure): void {
+    if (this.closed || this.followRetryTimer !== undefined) return;
+    this.followRetryAttempt += 1;
+    if (this.followRetryAttempt === 1) {
+      this.options.emit({
+        type: "session.notice",
+        sessionId: this.options.id,
+        notice: {
+          id: `follow-${randomUUID()}`,
+          severity: "warning",
+          title: "Lost the DSH session stream",
+          description: error.message,
+        },
+      });
+    }
+    if (this.followRetryAttempt > STREAM_RETRY_MAX_ATTEMPTS) {
+      console.error(
+        `[dsh-web] session ${this.options.id} follow stream failed ${String(STREAM_RETRY_MAX_ATTEMPTS)} retries in a row; giving up (${error.code} ${error.message})`,
+      );
+      return;
+    }
+    this.followRetryTimer = setTimeout(() => {
+      this.followRetryTimer = undefined;
+      if (!this.closed) this.openFollowStream();
+    }, this.streamRetryDelay(this.followRetryAttempt));
+    this.followRetryTimer.unref?.();
+  }
+
+  private scheduleProjectionRetry(error: DshFailure, nativeId: string): void {
+    if (
+      this.closed ||
+      this.nativeId !== nativeId ||
+      this.projectionRetryTimer !== undefined
+    ) {
+      return;
+    }
+    this.projectionRetryAttempt += 1;
+    if (this.projectionRetryAttempt === 1) {
+      console.error(
+        `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
+      );
+    }
+    if (this.projectionRetryAttempt > STREAM_RETRY_MAX_ATTEMPTS) {
+      console.error(
+        `[dsh-web] session ${nativeId} projection stream failed ${String(STREAM_RETRY_MAX_ATTEMPTS)} retries in a row; giving up`,
+      );
+      return;
+    }
+    this.projectionRetryTimer = setTimeout(() => {
+      this.projectionRetryTimer = undefined;
+      if (!this.closed && this.nativeId === nativeId) this.openProjectionStream();
+    }, this.streamRetryDelay(this.projectionRetryAttempt));
+    this.projectionRetryTimer.unref?.();
   }
 
   private reopenFollow(): void {
@@ -1540,12 +1711,22 @@ export class Session {
    */
   private openProjectionStream(): void {
     if (this.nativeId === undefined || this.projections !== null) return;
+    if (this.projectionRetryTimer !== undefined) {
+      clearTimeout(this.projectionRetryTimer);
+      this.projectionRetryTimer = undefined;
+    }
     const nativeId = this.nativeId;
     this.projections = this.options.wire.open(
       "session/observeProjections",
       { request: { sessionId: nativeId } },
       {
         item: (value) => {
+          // Any frame proves the stream is working; reset the failure run.
+          this.projectionRetryAttempt = 0;
+          if (this.projectionRetryTimer !== undefined) {
+            clearTimeout(this.projectionRetryTimer);
+            this.projectionRetryTimer = undefined;
+          }
           if (typeof value !== "object" || value === null) return;
           const frame = value as { type?: unknown; changes?: unknown };
           if (frame.type !== "projection" || !Array.isArray(frame.changes)) return;
@@ -1566,14 +1747,24 @@ export class Session {
         },
         end: () => {
           this.projections = null;
-          if (!this.closed) this.reopenProjections();
+          if (!this.closed) {
+            this.scheduleProjectionRetry(
+              { code: "stream-ended", message: "dsh ended the projection stream", details: {} },
+              nativeId,
+            );
+          }
         },
         error: (error) => {
           this.projections = null;
-          console.error(
-            `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
-          );
-          if (!this.closed) this.reopenProjections();
+          if (this.closed) return;
+          if (error.code === "upstream-lost") {
+            console.error(
+              `[dsh-web] session ${nativeId} projection stream error: ${error.code} ${error.message}`,
+            );
+            this.reopenProjections();
+            return;
+          }
+          this.scheduleProjectionRetry(error, nativeId);
         },
       },
     );
@@ -1821,6 +2012,17 @@ export class Session {
   private acceptFrame(value: unknown): void {
     if (typeof value !== "object" || value === null) return;
     const frame = value as { type?: unknown };
+    if (this.followBuffering) {
+      // The snapshot answering an open waiter settles the handshake; every
+      // other frame (live events, assistant-stream frames) waits until the
+      // open flow has adopted and replayed the snapshot, then drains in order.
+      const settlesOpenWaiter = frame.type === "snapshot" && this.snapshotWaiters.length > 0;
+      if (!settlesOpenWaiter) {
+        this.bufferedFollowFrames.push(value);
+        return;
+      }
+    }
+    this.noteFollowHealthy();
     if (frame.type === "snapshot") {
       const snapshot = value as FollowSnapshot;
       const waiter = this.snapshotWaiters.shift();
@@ -1947,6 +2149,11 @@ export class Session {
     const baseline = snapshot.assistantStream?.activeAttempt;
     if (baseline !== undefined) {
       for (const item of this.streamFold.adoptBaseline(baseline)) this.item(item);
+    } else {
+      // The snapshot is authoritative for in-flight attempts: with no active
+      // attempt, a locally tracked partial is stale and must not keep consuming
+      // frames or capture a later settlement under its provisional ids.
+      this.streamFold.discardLive();
     }
   }
 
@@ -2668,7 +2875,10 @@ export class Session {
       { jobId, ...(this.nativeId === "" ? {} : { sessionId: this.nativeId }) },
       (frame) => {
         if (frame.type === "output" && frame.text !== undefined) {
-          this.jobOutput.set(jobId, (this.jobOutput.get(jobId) ?? "") + frame.text);
+          this.jobOutput.set(
+            jobId,
+            appendBoundedTail(this.jobOutput.get(jobId) ?? "", frame.text),
+          );
           return;
         }
         if (frame.type === "status" && isJobRow(frame.row)) {
@@ -2788,6 +2998,11 @@ export class Session {
 
   private acceptTurnStart(data: Record<string, unknown>, replay: boolean): void {
     this.blank = false;
+    // Replay rebuilds the durable projection only. It must never take an id
+    // from pendingTurns or replace the live currentTurn: snapshot history holds
+    // every past turn/start, and shifting queued-prompt ids into that history
+    // leaves the queued prompt starting later under a random id Paseo never saw.
+    if (replay) return;
     const dshTurn = typeof data.turn === "number" ? data.turn : 0;
     const id = this.pendingTurns.shift() ?? `turn-${String(dshTurn)}-${randomUUID()}`;
     this.currentTurn = {
@@ -2796,7 +3011,6 @@ export class Session {
       startTotals: this.tokenUsage ? { ...this.tokenUsage } : undefined,
       startedAt: new Date().toISOString(),
     };
-    if (replay) return;
     this.options.emit({
       type: "session.turn",
       sessionId: this.options.id,
@@ -2808,6 +3022,14 @@ export class Session {
   private acceptTurnEnd(data: Record<string, unknown>, replay: boolean): void {
     const turn = this.currentTurn;
     if (turn === null) return;
+    if (replay) {
+      // Reconnect reconciliation: the snapshot's history may contain the end of
+      // the turn THIS connection is still tracking (it finished while the
+      // socket was down). Settle that live turn — never a historical turn
+      // Paseo never saw start — and ignore every other replayed turn/end.
+      const dshTurn = typeof data.turn === "number" ? data.turn : undefined;
+      if (dshTurn === undefined || dshTurn !== turn.dshTurn) return;
+    }
     if (this.interruptTimer !== undefined) {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
@@ -2829,14 +3051,13 @@ export class Session {
             ...(typeof reason?.error?.code === "string" ? { code: reason.error.code } : {}),
           }
         : undefined;
-    this.finishTurn(turn, state, error, replay);
+    this.finishTurn(turn, state, error);
   }
 
   private finishTurn(
     turn: { id: string; dshTurn: number; startTotals: TokenBuckets | undefined; startedAt: string },
     state: "completed" | "failed" | "canceled",
     error: ProviderError | undefined,
-    replay = false,
   ): void {
     this.currentTurn = null;
     // D-14: usage emission is projection-driven (the tokenUsage frame for the
@@ -2846,9 +3067,8 @@ export class Session {
     // totals plus the sessionStats projection verbatim. Keyed by the DSH
     // session id — stable across resumes. A host that serves no tokenUsage
     // projection (no DSH figures available) writes no row rather than a
-    // self-derived one. Replay must not re-write rows: the turn already has
-    // one.
-    if (this.nativeId !== undefined && !replay && this.tokenUsage !== undefined) {
+    // self-derived one.
+    if (this.nativeId !== undefined && this.tokenUsage !== undefined) {
       const start = turn.startTotals ?? zeroBuckets();
       const now = this.tokenUsage;
       this.options.usageSink?.(this.nativeId, {
@@ -2863,7 +3083,6 @@ export class Session {
         endedAt: new Date().toISOString(),
       });
     }
-    if (replay) return;
     this.options.emit({
       type: "session.turn",
       sessionId: this.options.id,

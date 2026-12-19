@@ -12,6 +12,15 @@ import { z } from "zod";
 const agentId = z.string().min(1);
 const terminalId = z.string().min(1);
 
+/**
+ * What one Send action writes to the terminal: the draft plus the newline a
+ * shell needs to execute it. Without the newline the text is only typed at the
+ * prompt (audit finding 10).
+ */
+export function terminalSendPayload(draft: string): string {
+  return `${draft}\n`;
+}
+
 /** `terminal/list` on the wire for the resolved DSH session. */
 export const terminalPanelList = defineRpc({
   name: "dsh-web-provider.terminal-panel.list",

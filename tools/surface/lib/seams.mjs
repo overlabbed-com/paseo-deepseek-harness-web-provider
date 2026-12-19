@@ -19,7 +19,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
-const METHOD_SHAPE = /^[a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+$/;
+// `$`-prefixed gateway routes: `$events` has no slash, `$events/result` does.
+const METHOD_SHAPE = /^(?:\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+)$/;
 const MIME = /^(?:text|image|application|audio|video|multipart|message|font|model|chemical)\/[\w.+-]+$/;
 
 function add(map, name, file) {
@@ -30,6 +31,8 @@ function add(map, name, file) {
 /**
  * sources: Array of { file, content } (file = repo-relative posix path).
  * Returns { methods, events, references } — name → sorted file lists.
+ * @param {Array<{file: string, content: string}>} sources
+ * @returns {{methods: Record<string, string[]>, events: Record<string, string[]>, references: Record<string, string[]>}}
  */
 export function scanSeams(sources) {
   const methods = {};
@@ -43,7 +46,7 @@ export function scanSeams(sources) {
     for (const m of content.matchAll(/\bcase\s+["']([^"']+)["']\s*:/g)) {
       if (METHOD_SHAPE.test(m[1]) && !MIME.test(m[1])) add(events, m[1], file);
     }
-    for (const m of content.matchAll(/["']([a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+)["']/g)) {
+    for (const m of content.matchAll(/["'](\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+)["']/g)) {
       const name = m[1];
       if (MIME.test(name)) continue;
       if (methods[name]?.includes(file) || events[name]?.includes(file)) continue;
@@ -58,7 +61,7 @@ export function scanSeams(sources) {
   return { methods: sortNames(methods), events: sortNames(events), references: sortNames(references) };
 }
 
-/** Gather { file, content } for every non-test TypeScript file under rootDir. */
+/** Gather { file, content } for every non-test TypeScript file under rootDir. @param {string} rootDir @returns {Promise<Array<{file: string, content: string}>>} */
 export async function collectServerSources(rootDir) {
   const out = [];
   async function walk(dir) {

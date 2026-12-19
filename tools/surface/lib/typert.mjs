@@ -18,7 +18,11 @@ const REMOTE_CALL = /createTypertRemoteInfo\s*\(/g;
 const TYPERT_DECL = /export const TYPERT\s*=\s*\{/;
 const MODEL_KEY = /\bmodel:\s*\{/g;
 
-/** Extract and parse the createTypertRemoteInfo({...}) first-argument object. */
+/**
+ * Extract and parse the createTypertRemoteInfo({...}) first-argument object.
+ * @param {string} source
+ * @returns {any}
+ */
 export function extractRemoteBlock(source) {
   REMOTE_CALL.lastIndex = 0;
   let match;
@@ -36,6 +40,7 @@ export function extractRemoteBlock(source) {
  * JSON-parseable — the model sub-object is. Returns null when absent or
  * unparseable (shape drift must degrade to empty sections, not throw).
  */
+/** @param {string} source @returns {any} */
 export function extractTypertModel(source) {
   const decl = TYPERT_DECL.exec(source);
   if (!decl) return null;
@@ -104,6 +109,7 @@ function skipString(text, i) {
  * Events come from the $remote block when it carries them (the brief's
  * example shape) and otherwise from TYPERT.model.events.
  */
+/** @param {any} remote @param {any} [model] @returns {any} */
 export function canonicalizeRemote(remote, model = null) {
   const methods = {};
   for (const [name, m] of Object.entries(remote.methods ?? {})) {
@@ -131,7 +137,7 @@ export function canonicalizeRemote(remote, model = null) {
   return { package: remote.package ?? null, methods, events: events ?? [] };
 }
 
-/** typert.host.js source text → canonical { package, methods, events }. */
+/** typert.host.js source text → canonical { package, methods, events }. @param {string} source @returns {any} */
 export function parseTypertHost(source) {
   return canonicalizeRemote(extractRemoteBlock(source), extractTypertModel(source));
 }
