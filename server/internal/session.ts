@@ -3640,7 +3640,7 @@ export class Session {
     // keeps the mode the UI shows honest; when the host cannot answer, the
     // requested id stands.
     const composed = await this.options.wire.call("agentPresets/composed", {
-      agent: this.nativeId,
+      agentId: this.nativeId,
     });
     this.currentPreset =
       composed.ok && typeof composed.value === "string" ? composed.value : id;
