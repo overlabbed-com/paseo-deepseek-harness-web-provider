@@ -156,12 +156,15 @@ live("0.3.0 capability probe", () => {
   let host: DshHost;
   let home: string;
   let cwd: string;
+  let dshVersion: string;
 
   beforeAll(async () => {
     home = await mkdtemp(path.join(os.tmpdir(), "dsh-cap-probe-home-"));
     cwd = await mkdtemp(path.join(os.tmpdir(), "dsh-cap-probe-cwd-"));
+    const binary = await dshBinary();
+    dshVersion = (await execFileAsync(binary, ["--version"])).stdout.trim();
     host = await DshHost.start({
-      command: [await dshBinary()],
+      command: [binary],
       env: { ...process.env, DSH_HOME: home } as Record<string, string>,
       cwd,
     });
@@ -250,7 +253,7 @@ live("0.3.0 capability probe", () => {
         RESULTS,
         JSON.stringify(
           {
-            host: "dsh 0.3.0-rc.1",
+            host: `dsh ${dshVersion}`,
             probedAt: new Date().toISOString(),
             counts,
             answers,
