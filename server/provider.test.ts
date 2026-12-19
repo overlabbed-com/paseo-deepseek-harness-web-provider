@@ -502,11 +502,20 @@ describe("dsh-web provider", () => {
       "Ops",
       "Plan",
     ]);
-    // Plan is a toggle, the D-23a agent-team toggle rides the agentTeam
+    // Plan is a toggle, the D-23a Agent teams dropdown rides the agentTeam
     // projection, and the permission preset is a select: all three coexist.
     expect(config.config.settings).toEqual([
       expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
-      expect.objectContaining({ id: "agent_team", type: "toggle", value: false }),
+      expect.objectContaining({
+        id: "agent_team",
+        type: "select",
+        label: "Agent teams",
+        value: "off",
+        options: [
+          { label: "Off", value: "off" },
+          { label: "On", value: "on" },
+        ],
+      }),
       expect.objectContaining({
         id: "permission_preset",
         type: "select",
@@ -1593,29 +1602,76 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     expect(card.item.detail).toMatchObject({ type: "sub_agent", childSessionId: "session-fake-child-1" });
   });
 
-  it("maps team/mode onto a settings toggle and wires the toggle to agentTeams/setEnabled (D-23a)", async () => {
+  it("maps team/mode onto an Agent teams dropdown and wires picks to agentTeams/setEnabled (D-23a)", async () => {
     const { open, prompt, request, wait } = await harness();
     await open();
-    // The snapshot's agentTeam projection publishes the toggle from open.
-    const toggle = await wait((event) => teamToggle(event, false));
-    if (toggle.type !== "session.config") throw new Error("config missing");
-    // The durable selection event flips the toggle live.
+    // The snapshot's agentTeam projection publishes the dropdown from open.
+    const initial = await wait((event) => teamSetting(event, "off"));
+    if (initial.type !== "session.config") throw new Error("config missing");
+    // The durable selection event flips the displayed selection live.
     await prompt("team-toggle");
-    await wait((event) => teamToggle(event, true));
-    // The toggle change reaches the real host method.
+    await wait((event) => teamSetting(event, "on"));
+    // Browsing the dropdown emits no configure; picking Off then On reaches
+    // the real host method and re-confirms the selection in the config.
     const home = process.env.PASEO_HOME ?? "";
     const before = await readRequests(home);
     await request({
       type: "session.configure",
+      requestId: "team-off",
+      sessionId: "s",
+      changes: { settings: { agent_team: "off" } },
+    });
+    await wait((event) => teamSetting(event, "off"));
+    await request({
+      type: "session.configure",
       requestId: "team-on",
+      sessionId: "s",
+      changes: { settings: { agent_team: "on" } },
+    });
+    await wait((event) => teamSetting(event, "on"));
+    const calls = (await readRequests(home, before)).filter(
+      (row) => row["method"] === "agentTeams/setEnabled",
+    );
+    expect(calls).toMatchObject([
+      { agentId: "session-fake-1", enabled: false },
+      { agentId: "session-fake-1", enabled: true },
+    ]);
+  });
+
+  it("still accepts the legacy boolean agent_team setting", async () => {
+    const { open, request, wait, cwd } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "team-legacy",
       sessionId: "s",
       changes: { settings: { agent_team: true } },
     });
-    const rows = await readRequests(home, before);
-    const call = rows.find((row) => row["method"] === "agentTeams/setEnabled");
-    expect(call).toMatchObject({ agentId: "session-fake-1", enabled: true });
-    // The host's team/mode echo re-confirms the selection in the config.
-    await wait((event) => teamToggle(event, true));
+    await wait((event) => teamSetting(event, "on"));
+    const records = await recordedRequests(cwd);
+    expect(
+      records.find((row) => row["method"] === "agentTeams/setEnabled"),
+    ).toMatchObject({ enabled: true });
+  });
+
+  it("refuses an invalid agent_team choice before calling the host", async () => {
+    const { open, request, wait, cwd } = await harness();
+    await open();
+    const before = (await recordedRequests(cwd)).length;
+    await request({
+      type: "session.configure",
+      requestId: "team-bad",
+      sessionId: "s",
+      changes: { settings: { agent_team: "maybe" } },
+    });
+    const failed = await wait(
+      (event) => event.type === "request.failed" && event.requestId === "team-bad",
+    );
+    if (failed.type !== "request.failed") throw new Error("failed missing");
+    expect(failed.error.code).toBe("INVALID_SETTING");
+    expect(failed.error.message).toContain("agent_team");
+    const rows = (await recordedRequests(cwd)).slice(before);
+    expect(rows.some((row) => row["method"] === "agentTeams/setEnabled")).toBe(false);
   });
 
   it("refuses an unknown setting alongside the known ones", async () => {
@@ -1635,12 +1691,16 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
   });
 });
 
-/** A config event whose agent-team toggle reads `value` (D-23a). */
-function teamToggle(event: TestEvent, value: boolean): boolean {
+/** A config event whose Agent teams dropdown reads `value` (D-23a). */
+function teamSetting(event: TestEvent, value: "on" | "off"): boolean {
   return (
     event.type === "session.config" &&
     event.config.settings.some(
-      (setting: any) => setting.type === "toggle" && setting.id === "agent_team" && setting.value === value,
+      (setting: any) =>
+        setting.type === "select" &&
+        setting.id === "agent_team" &&
+        setting.value === value &&
+        setting.options.some((option: any) => option.value === value),
     )
   );
 }
