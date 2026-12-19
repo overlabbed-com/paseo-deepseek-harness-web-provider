@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useQuery } from "@tanstack/react-query";
 import { useRpc, type PluginAgentPanelProps } from "@getpaseo/plugin/client";
@@ -11,6 +11,11 @@ import {
   terminalPanelSnapshot,
   terminalSendPayload,
 } from "../shared/terminal-panel.js";
+import {
+  panelAgentChanged,
+  panelAttached,
+  panelHandBackResult,
+} from "./terminal-model.js";
 
 /**
  * The DSH terminals workspace panel (agent-scoped): the client half of the
@@ -32,6 +37,8 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmHandBack, setConfirmHandBack] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const listCall = useRpc(terminalPanelList);
   const openCall = useRpc(terminalPanelOpen);
@@ -39,6 +46,35 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
   const closeCall = useRpc(terminalPanelClose);
   const snapshotCall = useRpc(terminalPanelSnapshot);
   const handBackCall = useRpc(terminalPanelHandBack);
+
+  // Finding 14: detach when the panel unmounts or the agent changes. The
+  // server keeps the attach stream and its buffer alive until told otherwise.
+  const activeRef = useRef<string | null>(null);
+  const closeRef = useRef(closeCall);
+  useEffect(() => {
+    activeRef.current = active;
+  }, [active]);
+  useEffect(() => {
+    closeRef.current = closeCall;
+  }, [closeCall]);
+  useEffect(() => {
+    return () => {
+      const terminalId = activeRef.current;
+      if (terminalId !== null) {
+        void closeRef.current({ agentId, terminalId }).catch(() => undefined);
+      }
+    };
+  }, [agentId]);
+  // Finding 15: a new agent starts with a clean panel, never the previous
+  // agent's terminal id, pending confirmation or stale notice.
+  useEffect(() => {
+    const reset = panelAgentChanged();
+    setActive(reset.active);
+    setConfirmHandBack(reset.confirmHandBack);
+    setNotice(reset.notice);
+    setActionError(null);
+    setDraft("");
+  }, [agentId]);
 
   const terminals = useQuery({
     queryKey: ["dsh-terminal-list", agentId],
@@ -57,13 +93,18 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
 
   async function attach(terminalId?: string): Promise<void> {
     setBusy(true);
+    setActionError(null);
     try {
       const result =
         terminalId === undefined
           ? await openCall({ agentId })
           : await openCall({ agentId, terminalId });
-      setActive(result.terminalId);
-      await snapshot.refetch();
+      const next = panelAttached({ active, confirmHandBack, notice }, result.terminalId);
+      setActive(next.active);
+      setConfirmHandBack(next.confirmHandBack);
+      setNotice(next.notice);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
     }
@@ -72,6 +113,7 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
   async function handBack(): Promise<void> {
     if (active === null) return;
     setBusy(true);
+    setActionError(null);
     try {
       // First press asks the host; when it answers with the prompt, the button
       // becomes a confirm so the second press is the person explicit yes.
@@ -80,7 +122,11 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
         terminalId: active,
         confirmed: confirmHandBack,
       });
-      setConfirmHandBack(result.outcome === "needs-confirmation");
+      const next = panelHandBackResult({ active, confirmHandBack, notice }, result.outcome);
+      setConfirmHandBack(next.confirmHandBack);
+      setNotice(next.notice);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
     }
@@ -88,10 +134,14 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
   async function detach(): Promise<void> {
     if (active === null) return;
     setBusy(true);
+    setActionError(null);
     try {
       await closeCall({ agentId, terminalId: active });
       setActive(null);
       setConfirmHandBack(false);
+      setNotice(null);
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
     }
@@ -99,10 +149,15 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
 
   async function sendDraft(): Promise<void> {
     if (active === null || draft === "") return;
+    const sent = draft;
     setBusy(true);
+    setActionError(null);
     try {
-      await sendCall({ agentId, terminalId: active, data: terminalSendPayload(draft) });
-      setDraft("");
+      await sendCall({ agentId, terminalId: active, data: terminalSendPayload(sent) });
+      // Keep anything typed while the send was in flight.
+      setDraft((current) => (current === sent ? "" : current));
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
     }
@@ -248,6 +303,8 @@ export function TerminalPanel({ theme, layout, params }: PluginAgentPanelProps) 
       ) : null}
 
       {failure !== null ? <Text style={styles.error}>{failure.message}</Text> : null}
+      {actionError !== null ? <Text style={styles.error}>{actionError}</Text> : null}
+      {notice !== null ? <Text style={styles.muted}>{notice}</Text> : null}
 
       <View style={styles.row}>
         <TextInput

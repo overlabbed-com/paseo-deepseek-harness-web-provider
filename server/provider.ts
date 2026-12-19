@@ -33,6 +33,7 @@ import {
   registerTerminalBridge,
   unregisterTerminalBridge,
 } from "./internal/terminal-bridge.js";
+import { clearTerminalAttaches, dropTerminalAttachesForAgent } from "./terminal-panel.js";
 import { usageLogWriter } from "./internal/usage-log.js";
 import { DshError, type DshResult, type DshWire, type StreamHandle } from "./internal/wire.js";
 
@@ -401,6 +402,7 @@ function createConnection(
       }
       sessions.clear();
       clearTerminalBridges();
+      clearTerminalAttaches();
     });
     return started;
   }
@@ -685,6 +687,7 @@ function createConnection(
               childrenOfParent.delete(entry.childId);
               unregisterSurface(entry.childId);
               unregisterTerminalBridge(entry.childId);
+              dropTerminalAttachesForAgent(entry.childId);
             },
             subagent: {
               dshSessionId: entry.childId,
@@ -737,6 +740,9 @@ function createConnection(
             sessions.delete(input.sessionId);
             unregisterSurface(input.sessionId);
             unregisterTerminalBridge(input.sessionId);
+            if (session.dshSessionId !== undefined) {
+              dropTerminalAttachesForAgent(session.dshSessionId);
+            }
           },
         });
         sessions.set(input.sessionId, session);
@@ -1203,6 +1209,7 @@ function createConnection(
       await Promise.all([...sessions.values()].map((session) => session.close().catch(() => {})));
       sessions.clear();
       clearTerminalBridges();
+      clearTerminalAttaches();
       listeners.clear();
       host = undefined;
       if (patchDirectory !== undefined)

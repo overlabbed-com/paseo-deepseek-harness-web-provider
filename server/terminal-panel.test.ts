@@ -74,7 +74,10 @@ async function recordedRequests(home: string): Promise<Record<string, unknown>[]
 }
 
 /** Boots one provider connection over the fake host and opens one session. */
-async function harness(): Promise<{ home: string }> {
+async function harness(): Promise<{
+  home: string;
+  connection: { send(input: ProviderInput): Promise<void>; close(): Promise<void> };
+}> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "dsh-panel-test-"));
   temporary.push(cwd);
   const launch: ProviderLaunch = {
@@ -102,7 +105,7 @@ async function harness(): Promise<{ home: string }> {
     () => events.some((event) => event.type === "session.ready"),
     "session.ready",
   );
-  return { home: cwd };
+  return { home: cwd, connection };
 }
 
 describe("TerminalBuffer", () => {
@@ -353,5 +356,34 @@ describe("terminal panel RPCs", () => {
         call("dsh-web-provider.terminal-panel.send", { agentId: "s", terminalId, data: "x" }),
       ).rejects.toThrow(/not attached/);
     }
+  });
+
+  it("drops every attach for a session when that session closes (finding 14)", async () => {
+    const { connection } = await harness();
+    const opened = await call<{ ok: true; terminalId: string }>(
+      "dsh-web-provider.terminal-panel.open",
+      { agentId: "s" },
+    );
+    expect(openAttachCount()).toBe(1);
+    await connection.send({
+      type: "session.close",
+      requestId: "close-session-attach",
+      sessionId: "s",
+    });
+    await waitFor(() => openAttachCount() === 0, "attach cleanup after session.close");
+    await expect(
+      call("dsh-web-provider.terminal-panel.snapshot", {
+        agentId: "s",
+        terminalId: opened.terminalId,
+      }),
+    ).rejects.toThrow(/Unknown DSH session|not attached/);
+  });
+
+  it("drops every attach when the provider connection closes (finding 14)", async () => {
+    const { connection } = await harness();
+    await call("dsh-web-provider.terminal-panel.open", { agentId: "s" });
+    expect(openAttachCount()).toBe(1);
+    await connection.close();
+    expect(openAttachCount()).toBe(0);
   });
 });
