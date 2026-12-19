@@ -26,6 +26,42 @@ describe("timeline renderers: model helpers", () => {
     expect(primaryActionFor({ action: "open-location", title: "  " }).label).toBe("open-location");
   });
 
+  it("switches the plugin primary button to approve when install scripts were blocked", () => {
+    expect(
+      primaryActionFor({
+        action: "enable_official_plugin",
+        title: "Plugin",
+        decision: { phase: "failed", data: { pendingBuilds: ["sharp", "@scope/native"] } },
+      }),
+    ).toEqual({ verb: "approve", label: "Allow these scripts and retry" });
+    // Failed without blocked scripts, an empty list, or another phase keeps enable.
+    expect(
+      primaryActionFor({
+        action: "enable_official_plugin",
+        title: "Plugin",
+        decision: { phase: "failed", data: { errorCode: "operation-error" } },
+      }),
+    ).toEqual({ verb: "enable", label: "Enable" });
+    expect(
+      primaryActionFor({
+        action: "enable_official_plugin",
+        title: "Plugin",
+        decision: { phase: "failed", data: { pendingBuilds: [] } },
+      }).verb,
+    ).toBe("enable");
+    expect(
+      primaryActionFor({
+        action: "enable_official_plugin",
+        title: "Plugin",
+        decision: { phase: "enabled", data: { pendingBuilds: ["sharp"] } },
+      }).verb,
+    ).toBe("enable");
+    expect(primaryActionFor({ action: "enable_official_plugin", title: "Plugin" })).toEqual({
+      verb: "enable",
+      label: "Enable",
+    });
+  });
+
   it("keeps actions open only while unstarted or in a retryable phase", () => {
     expect(decisionIsOpen(undefined)).toBe(true);
     for (const phase of ["failed", "unconfirmed", "cancelled", "interrupted"]) {

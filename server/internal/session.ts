@@ -487,6 +487,11 @@ export class Session {
   private injectedSystemPrompt: string | undefined;
   private flowlyPrefix: string | undefined;
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
+  /** Pending `approval/request` waterfalls (tool approvals), keyed by Paseo permission id. */
+  private readonly pendingApprovals = new Map<
+    string,
+    { permissionId: string; eventId: string }
+  >();
   /**
    * S-04: every optional endpoint's outcome for this session, collected in
    * one place and summarized on one log line. `unprobed` endpoints (only
@@ -1853,6 +1858,49 @@ export class Session {
 
   /** A `$events` waterfall for this session: the host needs a human answer. */
   acceptWaterfall(event: string, eventId: string, request: Record<string, unknown>): void {
+    if (event === "approval/request") {
+      const toolName =
+        typeof request.toolName === "string" && request.toolName.trim() !== ""
+          ? request.toolName
+          : "tool";
+      const displayReason =
+        typeof request.displayReason === "object" && request.displayReason !== null
+          ? (request.displayReason as { en?: unknown }).en
+          : undefined;
+      const reason =
+        typeof request.reason === "string" && request.reason !== ""
+          ? request.reason
+          : typeof displayReason === "string" && displayReason !== ""
+            ? displayReason
+            : undefined;
+      const permissionId = `dsh-approval-${eventId}`;
+      this.pendingApprovals.set(permissionId, { permissionId, eventId });
+      this.options.emit({
+        type: "session.permission",
+        sessionId: this.options.id,
+        request: {
+          id: permissionId,
+          name: "tool-approval",
+          kind: "tool",
+          title: `Approve ${toolName}?`,
+          ...(reason === undefined ? {} : { description: reason }),
+          metadata: {
+            toolName,
+            ...(typeof request.callId === "string" ? { callId: request.callId } : {}),
+          },
+          actions: [
+            {
+              id: "allow",
+              label: "Allow once",
+              behavior: "allow",
+              variant: "primary",
+            },
+            { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
+          ],
+        },
+      });
+      return;
+    }
     if (event !== "user-questions/request") return;
     const questions = Array.isArray(request.questions)
       ? (request.questions as PendingQuestion["questions"])
@@ -1920,10 +1968,16 @@ export class Session {
     });
   }
 
-  /** The question was settled elsewhere (the DSH browser answered it). */
+  /** The waterfall was settled elsewhere (the DSH browser answered it) or cancelled. */
   onWaterfallCancel(eventId: string): void {
-    const permissionId = `dsh-question-${eventId}`;
-    if (!this.pendingQuestions.delete(permissionId)) return;
+    const questionId = `dsh-question-${eventId}`;
+    const approvalId = `dsh-approval-${eventId}`;
+    const permissionId = this.pendingQuestions.delete(questionId)
+      ? questionId
+      : this.pendingApprovals.delete(approvalId)
+        ? approvalId
+        : undefined;
+    if (permissionId === undefined) return;
     this.options.emit({
       type: "session.permission_resolved",
       sessionId: this.options.id,
@@ -1936,6 +1990,36 @@ export class Session {
     permissionId: string,
     response: ProviderPermissionResponse,
   ): Promise<void> {
+    const approval = this.pendingApprovals.get(permissionId);
+    if (approval !== undefined) {
+      // DSH's approval/request waterfall resolves to one closed outcome string;
+      // this card grants one call only, and any non-allow answer is a rejection.
+      const outcome = response.behavior === "allow" ? "allowed-once" : "rejected";
+      const result = await this.options.answerWaterfall(approval.eventId, {
+        kind: "result",
+        value: outcome,
+      });
+      if (!result.ok) {
+        this.options.emit({
+          type: "session.notice",
+          sessionId: this.options.id,
+          notice: {
+            id: `permission-${permissionId}`,
+            severity: "warning",
+            title: "Could not answer the host's approval request",
+            description: result.error.message,
+          },
+        });
+        throw new DshError(result.error.message, result.error.code);
+      }
+      this.pendingApprovals.delete(permissionId);
+      this.options.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
+      });
+      return;
+    }
     const pending = this.pendingQuestions.get(permissionId);
     if (pending === undefined) return;
     const answers = this.answersFor(pending, response);

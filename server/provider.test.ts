@@ -941,6 +941,88 @@ describe("dsh-web provider", () => {
     );
   });
 
+  it("surfaces a tool approval as a tool card and answers allowed-once", async () => {
+    const { open, prompt, wait, request, cwd } = await harness();
+    await open();
+    await prompt("please approve-tool");
+    const ask = await wait(
+      (event) => event.type === "session.permission" && event.request.kind === "tool",
+    );
+    if (ask.type !== "session.permission") throw new Error("permission missing");
+    expect(ask.request.id).toBe("dsh-approval-evt-approval");
+    expect(ask.request.name).toBe("tool-approval");
+    expect(ask.request.title).toBe("Approve bash?");
+    expect(ask.request.description).toBe("Run a command outside the workspace sandbox");
+    expect(ask.request.metadata).toEqual({ toolName: "bash", callId: "call-approval-1" });
+    expect(ask.request.actions).toEqual([
+      { id: "allow", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: "reject", label: "Reject", behavior: "deny", variant: "danger" },
+    ]);
+    await request({
+      type: "session.permission",
+      sessionId: "s",
+      permissionId: ask.request.id,
+      response: { behavior: "allow", selectedActionId: "allow" },
+    });
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" && event.permissionId === ask.request.id,
+    );
+    const answers = (await recordedRequests(cwd)).filter(
+      (entry) => entry.method === "$events/result",
+    );
+    expect(answers.at(-1)).toEqual({
+      method: "$events/result",
+      clientId: expect.any(String),
+      eventId: "evt-approval",
+      outcome: { kind: "result", value: "allowed-once" },
+    });
+  });
+
+  it("maps a rejected tool approval answer to rejected", async () => {
+    const { open, prompt, wait, request, cwd } = await harness();
+    await open();
+    await prompt("please approve-tool");
+    const ask = await wait(
+      (event) => event.type === "session.permission" && event.request.kind === "tool",
+    );
+    if (ask.type !== "session.permission") throw new Error("permission missing");
+    await request({
+      type: "session.permission",
+      sessionId: "s",
+      permissionId: ask.request.id,
+      response: { behavior: "deny", selectedActionId: "reject", message: "Denied by user" },
+    });
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" && event.permissionId === ask.request.id,
+    );
+    const answer = (await recordedRequests(cwd)).find(
+      (entry) => entry.method === "$events/result",
+    );
+    expect(answer?.outcome).toEqual({ kind: "result", value: "rejected" });
+  });
+
+  it("resolves a cancelled tool approval without sending an answer", async () => {
+    const { open, prompt, wait, cwd } = await harness();
+    await open();
+    await prompt("please approve-tool-cancel");
+    const ask = await wait(
+      (event) =>
+        event.type === "session.permission" &&
+        event.request.id === "dsh-approval-evt-approval-cancel",
+    );
+    if (ask.type !== "session.permission") throw new Error("permission missing");
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === "dsh-approval-evt-approval-cancel",
+    );
+    expect(
+      (await recordedRequests(cwd)).some((entry) => entry.method === "$events/result"),
+    ).toBe(false);
+  });
+
   it("advertises host skills and runs them as message text", async () => {
     const { open, events, send, wait } = await harness();
     await open();
