@@ -364,6 +364,33 @@ describe("dsh-web provider", () => {
     await wait((event) => event.type === "session.turn" && event.state === "completed");
   });
 
+  it("does not replace a saved session when session/state fails transiently", async () => {
+    const h = await harness();
+    await h.open(); // puts session-fake-1 on the host
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(h.cwd, "fake-state.json"), JSON.stringify({ error: "carrier" }));
+    await h.request({
+      type: "session.open",
+      requestId: "reopen-carrier-1",
+      sessionId: "keep-saved",
+      history: "skip",
+      config: { cwd: h.cwd, env: {}, settings: {}, mcpServers: {}, persist: true },
+      persistence: { version: 1, data: { sessionId: "session-fake-1" } },
+    });
+    const failed = h.events.find(
+      (event) => event.type === "request.failed" && event.requestId === "reopen-carrier-1",
+    );
+    if (failed?.type !== "request.failed") throw new Error("request.failed missing");
+    expect(failed.error.code).toBe("carrier");
+    expect(failed.error.message).toContain("could not check the saved session");
+    expect(
+      h.events.some((event) => event.type === "session.opened" && event.sessionId === "keep-saved"),
+    ).toBe(false);
+    const requests = await recordedRequests(h.cwd);
+    // Only the first open's create; the transient resume failure created nothing.
+    expect(requests.filter((row) => row.method === "session/create")).toHaveLength(1);
+  }, 20_000);
+
   it("reads the 0.3.0-rc.1 catalog name and falls back to the 0.2.2-rc.5 one", async () => {
     // Both shapes in one test: the installed host answers models/catalog; a
     // rolled-back host answers only session/modelCatalog. The legacy fake also
@@ -1636,6 +1663,83 @@ describe("dsh-web provider: surface-aware isolation (S-03)", () => {
     expect(offArgv).not.toContain("--patch");
     const on = await openWith(true);
     expect(await hostArgv(on.cwd, "relay")).toContain("--patch");
+  }, 20_000);
+
+  it("keeps the isolation overlay when a custom patch is supplied", async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    let customPatch = "";
+    const h = await harness({
+      beforeConnect: async (dir) => {
+        await writeProfile(dir, "", "web");
+        await writeProfile(dir, "", "relay");
+        customPatch = path.join(dir, "custom.yml");
+        await writeFile(customPatch, "- id: custom-row\n", "utf8");
+      },
+    });
+    await h.open("warm");
+    await h.request({
+      type: "session.close",
+      requestId: "close-custom-patch",
+      sessionId: "warm",
+    });
+    await h.request({
+      type: "session.open",
+      requestId: "iso-custom-patch",
+      sessionId: "iso-custom-patch",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { profile: "relay", patch: customPatch },
+      },
+    });
+    const argv = await hostArgv(h.cwd, "relay");
+    const patches = argv.flatMap((arg, index) =>
+      arg === "--patch" ? [argv[index + 1] ?? ""] : [],
+    );
+    expect(patches).toContain(customPatch);
+    expect(patches).toHaveLength(2);
+    const isolation = patches.find((entry) => entry !== customPatch);
+    expect(isolation).toBeDefined();
+    const content = await readFile(isolation as string, "utf8");
+    expect(content).toContain("- id: bridle-plugin");
+    expect(content).toContain("disabled: true");
+  }, 20_000);
+});
+
+describe("dsh-web provider: request isolation (finding 8)", () => {
+  it("runs interrupt immediately while a slow host read is in flight", async () => {
+    const h = await harness({ env: { DSH_FAKE_DELAY_ENDPOINTS: "session/list:1500" } });
+    await h.open();
+    await h.send({ type: "sessions", requestId: "slow-list" });
+    const started = Date.now();
+    await h.send({ type: "session.interrupt", requestId: "quick-interrupt", sessionId: "s" });
+    await h.wait(
+      (event) => event.type === "request.completed" && event.requestId === "quick-interrupt",
+      1_000,
+    );
+    expect(Date.now() - started).toBeLessThan(800);
+    // The slow call is still pending at that point — the interrupt overtook it.
+    expect(
+      h.events.some((event) => event.type === "sessions" && event.requestId === "slow-list"),
+    ).toBe(false);
+    await h.wait(
+      (event) => event.type === "sessions" && event.requestId === "slow-list",
+      5_000,
+    );
+  }, 20_000);
+
+  it("close aborts in-flight host calls instead of waiting for the timeout", async () => {
+    const h = await harness({ env: { DSH_FAKE_DELAY_ENDPOINTS: "session/list:5000" } });
+    await h.open();
+    await h.send({ type: "sessions", requestId: "slow-list-close" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const started = Date.now();
+    await h.connection.close();
+    expect(Date.now() - started).toBeLessThan(1_500);
   }, 20_000);
 });
 

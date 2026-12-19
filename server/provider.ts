@@ -257,7 +257,10 @@ function createConnection(
   let hostProfile: string | undefined;
   let patchDirectory: string | undefined;
   let catalog: CatalogValue | null = null;
-  let pending = Promise.resolve();
+  /** Host-level operations (catalog, sessions, schedule.*, terminal.*) stay in order with each other. */
+  let hostQueue = Promise.resolve();
+  /** Per-session chains: one session's slow call must never block another session. */
+  const sessionQueues = new Map<string, Promise<void>>();
   /**
    * S-04: the connection-level optional endpoints (probed when the catalog
    * loads). Same collected inventory as the session-level one: no optional
@@ -292,24 +295,28 @@ function createConnection(
     for (const listener of listeners) listener(event);
   }
 
-  async function isolationPatch(
-    options: DshWebOptions,
-    profile: string,
-  ): Promise<string | undefined> {
-    if (options.patch !== undefined) return options.patch;
+  /**
+   * Every patch overlay the boot needs, in order: the caller's custom overlay
+   * first, then (unless `isolate: false`) the isolation overlay that disables
+   * outward-facing rows. The custom overlay is ADDITIVE — it must never switch
+   * the isolation control off.
+   */
+  async function isolationPatches(options: DshWebOptions, profile: string): Promise<string[]> {
+    const patches: string[] = [];
+    if (options.patch !== undefined) patches.push(options.patch);
     const isolate = options.isolate ?? "auto";
-    if (isolate === false) return undefined;
+    if (isolate === false) return patches;
     const home = launch.env.DSH_HOME ?? join(homedir(), ".dsh");
     let text: string;
     try {
       text = await readFile(join(home, "profiles", profile, "cordis.patch.yml"), "utf8");
     } catch {
-      return undefined;
+      return patches;
     }
     const rows = OUTWARD_ROWS.filter((id) =>
       new RegExp(`(?:^|\\s)id:\\s*['"]?${id}['"]?\\s*$`, "mu").test(text),
     );
-    if (rows.length === 0) return undefined;
+    if (rows.length === 0) return patches;
     if (isolate === "auto" && connectivityDependent(text)) {
       // Surface-aware (S-03): on a relay/remote-transport profile the outward
       // rows can be the transport itself, so auto leaves them intact.
@@ -317,12 +324,13 @@ function createConnection(
         `[dsh-web] profile ${JSON.stringify(profile)} mounts a relay/remote transport row; ` +
           `outward rows left intact (isolate: auto)`,
       );
-      return undefined;
+      return patches;
     }
     patchDirectory = await mkdtemp(join(tmpdir(), "paseo-dsh-web-"));
     const file = join(patchDirectory, "isolate.yml");
     await writeFile(file, rows.map((id) => `- id: ${id}\n  disabled: true\n`).join(""), "utf8");
-    return file;
+    patches.push(file);
+    return patches;
   }
 
   let hostStart: Promise<DshHost> | undefined;
@@ -368,12 +376,12 @@ function createConnection(
       await host.close();
       host = undefined;
     }
-    const patch = await isolationPatch(options, profile);
+    const patches = await isolationPatches(options, profile);
     const started = await DshHost.start({
       command: [launch.command, ...launch.args],
       env: launch.env,
       profile,
-      patches: patch === undefined ? [] : [patch],
+      patches,
     });
     if (closed) {
       // The connection closed while the host was booting: do not leak the child.
@@ -608,11 +616,14 @@ function createConnection(
     return result.ok ? presetsFromHost(result.value) : [];
   }
 
-  async function dispatch(rawInput: ProviderInput): Promise<void> {
+  type ConnectionInput = ProviderInput | TerminalVerbInput | ScheduleVerbInput;
+
+  async function dispatch(
     // D-04/D-07: the schedule.* and terminal.* verbs are provider-side and not
-    // in Paseo's ProviderInput union yet; the widened local restores the
+    // in Paseo's ProviderInput union yet; the widened union restores the
     // discriminant narrowing those future-verb case labels need.
-    const input = rawInput as ProviderInput | TerminalVerbInput | ScheduleVerbInput;
+    input: ConnectionInput,
+  ): Promise<void> {
     switch (input.type) {
       case "catalog": {
         const started = await ensureHost({});
@@ -1082,6 +1093,50 @@ function createConnection(
     };
   }
 
+  /** Turn one request's failure into the event Paseo expects. */
+  function reportFailure(input: ConnectionInput, error: unknown): void {
+    const failure = asError(error);
+    if (input.type === "session.prompt") {
+      emit({
+        type: "session.prompt_result",
+        sessionId: input.sessionId,
+        clientMessageId: input.prompt.clientMessageId,
+        result: { type: "failed", error: failure },
+      });
+    } else if ("requestId" in input) {
+      emit({ type: "request.failed", requestId: input.requestId, error: failure });
+    } else {
+      // No request id to address: the envelope is malformed enough that
+      // Paseo cannot be told, so the refusal must not vanish. This is the
+      // only channel left for a named seam violation (internal/inbound.ts).
+      console.error(
+        `[dsh-web] ${input.type} failed with no requestId to report to: ${failure.message}`,
+      );
+    }
+  }
+
+  /** Dispatch one request and route its failure to Paseo. Never rejects. */
+  function runSafely(input: ConnectionInput): Promise<void> {
+    return dispatch(input).catch((error: unknown) => {
+      reportFailure(input, error);
+    });
+  }
+
+  /** Chain one agent-scoped request behind the rest of THAT session's work. */
+  function enqueueSession(sessionId: string, input: ConnectionInput): void {
+    const previous = sessionQueues.get(sessionId) ?? Promise.resolve();
+    const next = previous.then(() => (closed ? undefined : runSafely(input)));
+    sessionQueues.set(sessionId, next);
+    void next.finally(() => {
+      if (sessionQueues.get(sessionId) === next) sessionQueues.delete(sessionId);
+    });
+  }
+
+  /** Host-level work stays ordered with other host-level work, never with sessions. */
+  function enqueueHost(input: ConnectionInput): void {
+    hostQueue = hostQueue.then(() => (closed ? undefined : runSafely(input)));
+  }
+
   return {
     version: 1,
     capabilities: negotiated,
@@ -1094,31 +1149,31 @@ function createConnection(
       if (!input.type.startsWith("schedule.") && !input.type.startsWith("terminal.")) {
         requireProviderCapabilities(negotiated, input);
       }
-      pending = pending
-        .then(async () => {
-          if (!closed) await dispatch(input);
-          return undefined;
-        })
-        .catch((error: unknown) => {
-          const failure = asError(error);
-          if (input.type === "session.prompt") {
-            emit({
-              type: "session.prompt_result",
-              sessionId: input.sessionId,
-              clientMessageId: input.prompt.clientMessageId,
-              result: { type: "failed", error: failure },
-            });
-          } else if ("requestId" in input) {
-            emit({ type: "request.failed", requestId: input.requestId, error: failure });
-          } else {
-            // No request id to address: the envelope is malformed enough that
-            // Paseo cannot be told, so the refusal must not vanish. This is the
-            // only channel left for a named seam violation (internal/inbound.ts).
-            console.error(
-              `[dsh-web] ${input.type} failed with no requestId to report to: ${failure.message}`,
-            );
-          }
-        });
+      // Control verbs must never wait behind a slow read, prompt admission or
+      // another session: Stop and permission answers have to arrive while the
+      // host or another request is busy.
+      if (
+        input.type === "session.interrupt" ||
+        input.type === "session.permission" ||
+        input.type === "session.close" ||
+        input.type === "session.can_stop_runtime"
+      ) {
+        void runSafely(input);
+        return;
+      }
+      if (
+        input.type === "session.open" ||
+        input.type === "session.prompt" ||
+        input.type === "session.configure" ||
+        input.type === "session.revert"
+      ) {
+        enqueueSession(input.sessionId, input);
+        return;
+      }
+      // catalog, sessions, archive/unarchive, schedule.*, terminal.* and
+      // unknown verbs share the host chain. They never block an interrupt, a
+      // permission answer or another session's prompt.
+      enqueueHost(input);
     },
     onEvent(listener) {
       listeners.add(listener);
@@ -1129,12 +1184,25 @@ function createConnection(
     async close() {
       if (closed) return;
       closed = true;
-      await pending.catch(() => {});
+      // Stop the host first: wire.stop() aborts every in-flight unary call and
+      // terminates the child, so a request wedged on the host cannot hold
+      // daemon shutdown hostage for the full 120s wire timeout. Queued work
+      // then settles quickly; the short cap covers a handler stuck in a
+      // host-boot wait that the abort cannot reach.
+      const hostClosing = host?.close().catch(() => undefined);
+      const queues = Promise.allSettled([...sessionQueues.values(), hostQueue]);
+      await Promise.race([
+        queues,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2_000);
+          timer.unref?.();
+        }),
+      ]);
+      await hostClosing;
       await Promise.all([...sessions.values()].map((session) => session.close().catch(() => {})));
       sessions.clear();
       clearTerminalBridges();
       listeners.clear();
-      await host?.close().catch(() => {});
       host = undefined;
       if (patchDirectory !== undefined)
         await rm(patchDirectory, { recursive: true, force: true }).catch(() => {});

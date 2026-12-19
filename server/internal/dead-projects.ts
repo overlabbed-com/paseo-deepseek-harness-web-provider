@@ -1,19 +1,42 @@
 import { execCommand } from "@getpaseo/plugin/server";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
- * Self-heal for the project registry.
+ * Self-heal for the scratch-project registry.
  *
  * Paseo auto-registers a Project for any Workspace whose cwd is not already a
  * registered project. A DSH-web e2e test opens every feature session on a fresh
  * `mkdtemp` scratch directory under the OS temp dir, so each test leaves one
  * Project row behind whose root path the OS deletes minutes later. This sweep
- * removes every Project whose root path no longer exists on disk — at startup
- * and on a modest interval — so the registry accumulates no orphans no matter
- * where the leak comes from. It reaps, it does not prevent creation: the daemon
- * picks up the tmpdir cwd from `session.ts` `session/create` (cwd is daemon-side,
- * not settable by the provider), so the lever the provider controls is reaping.
+ * removes ONLY those scratch Projects — roots under the OS temp dir whose own
+ * directory entry is gone (lstat ENOENT) — at startup and on a modest interval.
+ *
+ * Safety rails from the 2026-12-19 audit:
+ * - Anything outside the canonical OS temp dir is never touched. A project on
+ *   an unplugged drive, an unmounted network share or a temporarily unreadable
+ *   folder is not evidence of absence; deleting it (and its workspaces) would
+ *   be irreversible data loss caused by a transient filesystem state.
+ * - Only lstat ENOENT counts as missing. EACCES, EIO and every other error is
+ *   "unknown" and skipped. lstat (not stat) keeps a dangling symlink alive.
+ * - The state is re-checked immediately before each delete, so a directory
+ *   that came back between listing and removal is kept.
+ * - One sweep runs at a time, and the returned stop function is called from the
+ *   plugin cleanup so a reload cannot stack timers.
  */
+
+export type ProjectPathState = "present" | "missing" | "unknown";
+
+/** What the filesystem says about a path. Only "missing" (lstat ENOENT) is absence. */
+export function projectPathState(path: string): ProjectPathState {
+  try {
+    lstatSync(path);
+    return "present";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code === "ENOENT" ? "missing" : "unknown";
+  }
+}
 
 interface ManagedProject {
   projectId: string;
@@ -27,32 +50,71 @@ export interface ProjectSweepDeps {
   list: () => Promise<ManagedProject[]>;
   /** Delete a project (and its workspaces) through the daemon. */
   remove: (projectId: string) => Promise<void>;
-  /** Whether a root path still exists on disk. Injected so tests need no temp dirs. */
-  exists: (path: string) => boolean;
+  /** Classifies a root path. Injected so tests need no temp dirs or mounts. */
+  state: (path: string) => ProjectPathState;
+  /** The scratch root a project must sit under; defaults to the OS temp dir. */
+  scratchRoot?: string;
   /** One log line per removal (or per failure). */
   log: (message: string) => void;
 }
 
+/** Resolve symlinks for the existing part of a path, keeping the missing tail. */
+function canonicalForComparison(target: string): string {
+  const absolute = resolve(target);
+  const tail: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : join(real, ...tail.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return absolute;
+      const parent = dirname(current);
+      if (parent === current) return absolute;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
 /**
- * A project is dead only when its root path is a non-empty string that no longer
- * exists. A missing or empty path is left alone: a path we cannot test is not one
- * we should delete.
+ * True only when `path` is strictly inside the canonical scratch root (never
+ * the root itself), after symlinks in the existing prefix are resolved. A
+ * symlink inside the temp dir that points at a real project therefore escapes
+ * this check instead of lending its target the scratch-dir protection.
  */
+export function isScratchPath(path: string, scratchRoot: string = tmpdir()): boolean {
+  if (path === "" || !isAbsolute(path)) return false;
+  let root: string;
+  try {
+    root = realpathSync(resolve(scratchRoot));
+  } catch {
+    return false;
+  }
+  const rel = relative(root, canonicalForComparison(path));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** A project is dead only when it is scratch AND its own entry is ENOENT. */
 export function isDeadProject(
   project: ManagedProject,
-  exists: (path: string) => boolean,
+  state: (path: string) => ProjectPathState,
+  scratchRoot: string = tmpdir(),
 ): boolean {
   const path = typeof project.path === "string" ? project.path : "";
   if (path === "") return false;
-  return !exists(path);
+  if (!isScratchPath(path, scratchRoot)) return false;
+  return state(path) === "missing";
 }
 
-/** Filter a project list down to the rows whose root path has vanished. */
+/** Filter a project list down to scratch projects whose root entry has vanished. */
 export function deadProjects(
   projects: readonly ManagedProject[],
-  exists: (path: string) => boolean,
+  state: (path: string) => ProjectPathState,
+  scratchRoot: string = tmpdir(),
 ): ManagedProject[] {
-  return projects.filter((project) => isDeadProject(project, exists));
+  return projects.filter((project) => isDeadProject(project, state, scratchRoot));
 }
 
 const CLI_TIMEOUT_MS = 15_000;
@@ -102,15 +164,16 @@ export function paseoSweepDeps(): ProjectSweepDeps {
   return {
     list: paseoProjectList,
     remove: paseoProjectDelete,
-    exists: (path) => existsSync(path),
+    state: projectPathState,
+    scratchRoot: tmpdir(),
     log: (message) => console.log(message),
   };
 }
 
 /**
- * Reap dead projects. Returns the count removed. A listing failure or a
- * per-project delete failure is logged and skipped, never thrown, so a flaky CLI
- * can never break the provider connection.
+ * Reap dead scratch projects. Returns the count removed. A listing failure or
+ * a per-project delete failure is logged and skipped, never thrown, so a flaky
+ * CLI can never break the provider connection.
  */
 export async function runDeadProjectSweep(deps: ProjectSweepDeps): Promise<number> {
   let projects: ManagedProject[];
@@ -120,9 +183,14 @@ export async function runDeadProjectSweep(deps: ProjectSweepDeps): Promise<numbe
     deps.log(`[dsh-web] dead-project sweep: listing failed, skipping (${errMessage(error)})`);
     return 0;
   }
+  const root = deps.scratchRoot ?? tmpdir();
   let removed = 0;
-  for (const project of deadProjects(projects, deps.exists)) {
+  for (const project of deadProjects(projects, deps.state, root)) {
+    const path = project.path as string;
     try {
+      // Re-check immediately before the destructive call: a mount or a
+      // recreated directory may have come back since the listing.
+      if (deps.state(path) !== "missing") continue;
       await deps.remove(project.projectId);
       removed += 1;
       deps.log(`[dsh-web] reap dead project ${project.projectId}`);
@@ -134,22 +202,34 @@ export async function runDeadProjectSweep(deps: ProjectSweepDeps): Promise<numbe
 }
 
 /**
- * Run the sweep immediately (reaping what already leaked) then on a modest
- * interval so the registry keeps pace with leaky test runs. The interval is
- * unref'd, so it never blocks the daemon from exiting, and each sweep is
- * idempotent — a second sweep finds nothing new to remove.
+ * Run one sweep immediately, then chain the next pass only after the previous
+ * finished, so a slow CLI can never overlap itself. The returned stop function
+ * cancels the pending timer; `contribute` calls it on unload so a plugin reload
+ * cannot stack sweeps.
  */
-export function startDeadProjectSweep(intervalMs = 60_000): () => void {
-  let stop = () => {};
-  void runDeadProjectSweep(paseoSweepDeps()).catch((error) =>
-    console.log(`[dsh-web] dead-project sweep failed: ${errMessage(error)}`),
-  );
-  if (intervalMs > 0) {
-    const timer = setInterval(() => {
-      void runDeadProjectSweep(paseoSweepDeps()).catch(() => {});
+export function startDeadProjectSweep(
+  intervalMs = 60_000,
+  deps: ProjectSweepDeps = paseoSweepDeps(),
+): () => void {
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const run = async (): Promise<void> => {
+    try {
+      await runDeadProjectSweep(deps);
+    } catch (error) {
+      deps.log(`[dsh-web] dead-project sweep failed: ${errMessage(error)}`);
+    }
+    if (stopped || intervalMs <= 0) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void run();
     }, intervalMs);
     timer.unref?.();
-    stop = () => clearTimeout(timer);
-  }
-  return stop;
+  };
+  void run();
+  return () => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  };
 }

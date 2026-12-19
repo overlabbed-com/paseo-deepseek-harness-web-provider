@@ -27,8 +27,9 @@ export default function contribute(server: PluginServerContext) {
   // Workspace whose cwd is a deleted directory (a DSH-web e2e test's mkdtemp
   // scratch dir). Sweep on load and on a modest interval so the registry
   // accumulates no orphans no matter where the leak comes from.
-  startDeadProjectSweep();
+  const stopDeadProjectSweep = startDeadProjectSweep();
   return () => {
+    stopDeadProjectSweep();
     stopTerminalPanel();
   };
 }

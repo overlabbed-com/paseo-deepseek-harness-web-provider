@@ -101,6 +101,8 @@ export class DshWire {
   private cookie: string | undefined;
   private readonly mux: Mux;
   private requestTimeoutMs: number;
+  /** Abort controllers of unary calls still waiting for a response. */
+  private readonly inFlight = new Set<AbortController>();
 
   constructor(baseUrl: string, options: { requestTimeoutMs?: number } = {}) {
     this.base = new URL(baseUrl);
@@ -123,6 +125,12 @@ export class DshWire {
 
   stop(): void {
     this.mux.stop();
+    // Shutdown must not wait out the full request timeout when the host is
+    // wedged: abort every unary call still in flight so its caller unblocks.
+    for (const controller of this.inFlight) {
+      controller.abort(new Error("the connection to dsh was stopped"));
+    }
+    this.inFlight.clear();
   }
 
   get connection(): MuxState {
@@ -136,6 +144,7 @@ export class DshWire {
   /** Invoke one endpoint; carrier failures fold into the error branch. */
   async call(endpoint: string, args: unknown, signal?: AbortSignal): Promise<DshResult> {
     const controller = new AbortController();
+    this.inFlight.add(controller);
     const timeout = setTimeout(() => {
       controller.abort(
         new Error(`dsh did not answer ${endpoint} in ${String(this.requestTimeoutMs)}ms`),
@@ -207,6 +216,7 @@ export class DshWire {
         error: { code, message: `${endpoint}: ${describe(error)}`, details: {} },
       };
     } finally {
+      this.inFlight.delete(controller);
       clearTimeout(timeout);
       if (signal !== undefined) signal.removeEventListener("abort", abort);
     }

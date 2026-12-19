@@ -224,6 +224,18 @@ const PERMISSION_SETTING_ID = "permission_preset";
 const AGENT_TEAM_SETTING_ID = "agent_team";
 const INTERRUPT_SETTLE_MS = 10_000;
 /**
+ * Refusal codes that mean the host genuinely does not know a persisted session.
+ * Any other failure of `session/state` (timeout, carrier error, 5xx) is
+ * transient and must fail the open, never fall through to `session/create`
+ * under the same id: that can replace the saved conversation the user asked
+ * to reopen with an empty one.
+ */
+const RESUME_NOT_FOUND_CODES = new Set([
+  "session/unknown",
+  "session/not-found",
+  "session-not-found",
+]);
+/**
  * Commands Paseo cannot present as a result (a ZIP download); the host still
  * lists them. D-12 measured the hiding reason against the installed 0.2.2-rc.3
  * host and it still holds: `/export`'s handler returns only "Session log
@@ -596,9 +608,14 @@ export class Session {
       });
       if (state.ok) {
         nativeId = adopted;
-      } else {
+      } else if (RESUME_NOT_FOUND_CODES.has(state.error.code)) {
         console.warn(
           `[dsh-web] session ${adopted} is unknown to the host (${state.error.code}); opening a fresh session`,
+        );
+      } else {
+        throw new DshError(
+          `dsh could not check the saved session ${adopted}: ${state.error.message}`,
+          state.error.code,
         );
       }
     }
