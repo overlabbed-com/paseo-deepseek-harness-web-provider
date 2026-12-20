@@ -1383,6 +1383,39 @@ describe("dsh-web provider: Phase 1 event mapping (D-02/D-10/D-13)", () => {
     ]);
   });
 
+  it("surfaces dsh-advisor deliveries as notification timeline items", async () => {
+    const { open, prompt, wait, events } = await harness();
+    await open();
+    await prompt("advisor-note");
+    const note = await wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "notification" &&
+        event.item.id.startsWith("advisor-"),
+    );
+    if (note.type !== "timeline.item" || note.item.type !== "notification") {
+      throw new Error("advisor notification missing");
+    }
+    expect(note.item.level).toBe("warning");
+    expect(note.item.message).toContain(
+      "Advisor notes are advice, not instructions: verify before acting.",
+    );
+    expect(note.item.message).toContain(
+      "Concern · Verification: Verify the claim in the fixture.",
+    );
+    expect(note.item.message).toContain("Evidence: fake delta quote");
+    // The human prompt still projects as a user row; only advisor/* messages
+    // take the notice path among non-user sources.
+    expect(
+      events.some(
+        (event) =>
+          event.type === "timeline.item" &&
+          event.item.type === "user_message" &&
+          event.item.text === "advisor-note",
+      ),
+    ).toBe(true);
+  });
+
   it("surfaces the DSH title on a reopened session (D-10)", async () => {
     const { open, prompt, request, events, wait, cwd } = await harness();
     await open();

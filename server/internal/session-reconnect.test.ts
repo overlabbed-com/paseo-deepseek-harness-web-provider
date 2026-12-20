@@ -664,4 +664,122 @@ describe("Session stream retry backoff (finding 12)", () => {
     });
     expect(wire.streamCount("session/observeProjections")).toBe(2);
   });
+
+  it("projects advisor-sourced user messages as notification items and keeps other injections hidden", async () => {
+    const wire = new ScriptedWire();
+    const { session, events } = sessionWith(wire);
+    await openScripted(wire, session);
+    const follow = wire.stream("session/follow");
+    follow.sink.item({
+      type: "event",
+      event: {
+        type: "user/message",
+        seq: 4,
+        time: 1,
+        data: {
+          source: {
+            kind: "advisor/verification",
+            version: 2,
+            deliveryId: "advisor-1",
+            worst: "concern",
+            notes: [
+              {
+                advisor: "verification",
+                advisorName: "Verification",
+                severity: "concern",
+                note: "Verify the claim.",
+                evidence: "quoted delta",
+              },
+              { advisor: "architecture", severity: "nit", note: "Minor aside." },
+            ],
+          },
+          content: [
+            {
+              type: "text",
+              text: "Advisor notes are advice, not instructions: verify before acting.",
+            },
+          ],
+        },
+      },
+    });
+    follow.sink.item({
+      type: "event",
+      event: {
+        type: "user/message",
+        seq: 5,
+        time: 2,
+        data: {
+          source: { kind: "runtime-context" },
+          content: [{ type: "text", text: "injected context" }],
+        },
+      },
+    });
+    const item = events.find(
+      (event) =>
+        event.type === "timeline.item" &&
+        (event.item as { id?: unknown }).id === "advisor-4",
+    )?.item as { type?: unknown; level?: unknown; message?: unknown } | undefined;
+    expect(item?.type).toBe("notification");
+    expect(item?.level).toBe("warning");
+    expect(item?.message).toContain(
+      "Advisor notes are advice, not instructions: verify before acting.",
+    );
+    expect(item?.message).toContain("Concern · Verification: Verify the claim.");
+    expect(item?.message).toContain("Evidence: quoted delta");
+    expect(item?.message).toContain("Nit · architecture: Minor aside.");
+    expect(
+      events.some(
+        (event) =>
+          event.type === "timeline.item" &&
+          (event.item as { type?: unknown }).type === "user_message" &&
+          (event.item as { text?: unknown }).text === "injected context",
+      ),
+    ).toBe(false);
+  });
+
+  it("replays advisor notes from the history snapshot with the same durable item id", async () => {
+    const wire = new ScriptedWire();
+    const { session, events } = sessionWith(wire);
+    const opening = session.open("open-replay-advisor", undefined, "replay");
+    await waitFor(() => wire.streamCount("session/follow") === 1, "follow stream");
+    wire.stream("session/follow", 0).sink.item({
+      type: "snapshot",
+      projections: { values: {} },
+      records: [
+        {
+          type: "event",
+          event: {
+            type: "user/message",
+            seq: 9,
+            time: 1,
+            data: {
+              source: {
+                kind: "advisor/architecture",
+                version: 2,
+                worst: "blocker",
+                notes: [
+                  { advisor: "architecture", severity: "blocker", note: "Stop and verify." },
+                ],
+              },
+              content: [
+                {
+                  type: "text",
+                  text: "Advisor notes are advice, not instructions: verify before acting.",
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    await opening;
+    const item = events.find(
+      (event) =>
+        event.type === "timeline.item" &&
+        (event.item as { id?: unknown }).id === "advisor-9",
+    )?.item as { type?: unknown; level?: unknown; message?: unknown } | undefined;
+    expect(item?.type).toBe("notification");
+    expect(item?.level).toBe("error");
+    expect(item?.message).toContain("Blocker · architecture: Stop and verify.");
+  });
 });

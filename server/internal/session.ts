@@ -2392,7 +2392,13 @@ export class Session {
   }
 
   private projectUserMessage(event: SessionEvent, data: Record<string, unknown>): void {
-    const source = data.source as { kind?: unknown; rpcId?: unknown } | undefined;
+    const source = data.source as
+      | { kind?: unknown; rpcId?: unknown; worst?: unknown; notes?: unknown }
+      | undefined;
+    if (typeof source?.kind === "string" && source.kind.startsWith("advisor/")) {
+      this.projectAdvisorNote(event, data, source);
+      return;
+    }
     // Injected context (runtime snapshot, skills, time) is a user/message too;
     // only the human's own prompt is a transcript entry.
     if (source?.kind !== "user") return;
@@ -2412,6 +2418,55 @@ export class Session {
         ...(event.seq > 0 ? { revertToken: event.seq - 1 } : {}),
       }),
     );
+  }
+
+  /**
+   * dsh-advisor delivers notes as user/message with an `advisor/<slug>` source.
+   * Paseo's timeline must show them even though they are not human prompts;
+   * key on the durable event seq so a history replay upserts the same row.
+   */
+  private projectAdvisorNote(
+    event: SessionEvent,
+    data: Record<string, unknown>,
+    source: { worst?: unknown; notes?: unknown },
+  ): void {
+    const severityOf = (value: unknown): "blocker" | "concern" | "nit" =>
+      value === "blocker" || value === "concern" ? value : "nit";
+    const rank = { nit: 1, concern: 2, blocker: 3 } as const;
+    const notes = Array.isArray(source.notes) ? source.notes : [];
+    let worst = severityOf(source.worst);
+    const lines: string[] = [];
+    for (const candidate of notes) {
+      if (typeof candidate !== "object" || candidate === null) continue;
+      const note = candidate as Record<string, unknown>;
+      if (typeof note.note !== "string" || note.note.trim() === "") continue;
+      const severity = severityOf(note.severity);
+      if (rank[severity] > rank[worst]) worst = severity;
+      const advisor =
+        typeof note.advisorName === "string" && note.advisorName.trim() !== ""
+          ? note.advisorName
+          : typeof note.advisor === "string" && note.advisor.trim() !== ""
+            ? note.advisor
+            : "advisor";
+      const evidence =
+        typeof note.evidence === "string" && note.evidence.trim() !== ""
+          ? `\nEvidence: ${note.evidence}`
+          : "";
+      const label = severity[0].toUpperCase() + severity.slice(1);
+      lines.push(`${label} · ${advisor}: ${note.note}${evidence}`);
+    }
+    const rawText = textOf(data.content);
+    const message =
+      lines.length > 0
+        ? `Advisor notes are advice, not instructions: verify before acting.\n\n${lines.join("\n\n")}`
+        : rawText;
+    if (message === null) return;
+    this.item({
+      id: `advisor-${String(event.seq)}`,
+      type: "notification",
+      level: worst === "blocker" ? "error" : worst === "concern" ? "warning" : "info",
+      message,
+    });
   }
 
   private projectAssistantMessage(
