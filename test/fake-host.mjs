@@ -2214,6 +2214,31 @@ function acceptPrompt(request, res, rpcId) {
         });
       }
 
+      if (text.includes("advisor-note")) {
+        broadcast(session, {
+          type: "user/message",
+          data: {
+            content: [{ type: "text", text: "Advisor notes are advice, not instructions: verify before acting." }],
+            source: {
+              kind: "advisor/verification",
+              version: 2,
+              deliveryId: `advisor-fake-${String(turn)}`,
+              worst: "concern",
+              notes: [
+                {
+                  advisor: "verification",
+                  advisorName: "Verification",
+                  severity: "concern",
+                  note: "Verify the claim in the fixture.",
+                  evidence: "fake delta quote",
+                },
+              ],
+            },
+            role: "user",
+          },
+        });
+      }
+
       broadcast(session, {
         type: "user/message",
         data: {
