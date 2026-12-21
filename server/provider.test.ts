@@ -1415,6 +1415,28 @@ describe("dsh-web provider", () => {
     expect(rows).toHaveLength(2);
   });
 
+  it("does not let an option-bearing open join the optionless eager warm boot", async () => {
+    const h = await harness({ env: { DSH_FAKE_START_DELAY_MS: "150" } });
+    await h.request({
+      type: "session.open",
+      requestId: "relay-immediate",
+      sessionId: "relay-1",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { profile: "relay", isolate: false },
+      },
+    });
+    const rows = (await recordedRequests(h.cwd)).filter((entry) => entry.method === "host-argv");
+    const lastArgv = rows.at(-1)?.argv as string[];
+    expect(lastArgv).toContain("--profile");
+    expect(lastArgv).toContain("relay");
+  });
+
   it("degrades loudly when the host refuses the interaction channel (S-02)", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {

@@ -468,14 +468,30 @@ function createConnection(
     return { patches, patchDirectory };
   }
 
-  let hostStart: Promise<DshHost> | undefined;
+  let hostLane: Promise<void> = Promise.resolve();
+  const hostStarts = new Map<string, Promise<DshHost>>();
 
-  /** Single-flight: the eager warm and the first request must share one boot. */
+  /**
+   * Single-flight per host identity: the eager warm and a request with the
+   * same launch share one boot, but an option-bearing open never joins the
+   * optionless warm promise (it queues behind it and replaces the host).
+   */
   function ensureHost(options: DshWebOptions): Promise<DshHost> {
-    hostStart ??= ensureHostOnce(options).finally(() => {
-      hostStart = undefined;
-    });
-    return hostStart;
+    const profile = options.profile ?? "web";
+    const key = hostKey(launch, options, profile);
+    const existing = hostStarts.get(key);
+    if (existing !== undefined) return existing;
+    const start = hostLane.then(() => ensureHostOnce(options));
+    hostLane = start.then(
+      () => undefined,
+      () => undefined,
+    );
+    hostStarts.set(key, start);
+    const settle = (): void => {
+      if (hostStarts.get(key) === start) hostStarts.delete(key);
+    };
+    void start.then(settle, settle);
+    return start;
   }
 
   /**
