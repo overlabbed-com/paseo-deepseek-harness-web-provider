@@ -242,6 +242,130 @@ export function createDshWebProvider(): ProviderRegistration {
   };
 }
 
+interface SharedHost {
+  readonly key: string;
+  readonly host: DshHost;
+  readonly patchDirectory?: string;
+  refs: number;
+  closed: boolean;
+}
+
+/**
+ * One DSH host per launch identity for the whole plugin process.
+ *
+ * Paseo rebuilds a provider client when provider configuration changes and
+ * keeps the previous client alive for running agents. A host owned by one
+ * connection therefore survives while a new connection opens the same
+ * persisted session; sharing the host keeps that session's resident agent and
+ * single-writer lock on the host the new connection reaches. Per-connection
+ * streams still cancel on connection close; only the last holder stops the host.
+ */
+const sharedHosts = new Map<string, SharedHost>();
+const pendingHosts = new Map<string, Promise<SharedHost>>();
+const closingHosts = new Map<string, Promise<void>>();
+
+/**
+ * The identity of the host a connection needs: identical launch, environment
+ * and provider options share one host. A config change that alters any of
+ * them is a different launch, so existing agents still need Paseo to keep
+ * them bound to their owning client or DSH to expose per-session close.
+ */
+function hostKey(launch: ProviderLaunch, options: DshWebOptions, profile: string): string {
+  const env = Object.entries(launch.env).sort(([left], [right]) => left.localeCompare(right));
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        launch.command,
+        launch.args,
+        env,
+        profile,
+        options.patch ?? null,
+        options.isolate ?? "auto",
+      ]),
+    )
+    .digest("hex");
+}
+
+async function acquireSharedHost(
+  key: string,
+  start: () => Promise<{ host: DshHost; patchDirectory?: string }>,
+): Promise<SharedHost> {
+  for (;;) {
+    const existing = sharedHosts.get(key);
+    if (existing !== undefined && existing.host.alive && !existing.closed) {
+      existing.refs += 1;
+      return existing;
+    }
+    // A last holder may still be shutting its host down. Wait for that child
+    // to exit before starting another host for the same session lock.
+    const closing = closingHosts.get(key);
+    if (closing !== undefined) {
+      await closing.catch(() => undefined);
+      continue;
+    }
+    let pending = pendingHosts.get(key);
+    if (pending === undefined) {
+      pending = (async () => {
+        try {
+          const { host, patchDirectory } = await start();
+          const entry: SharedHost = {
+            key,
+            host,
+            ...(patchDirectory === undefined ? {} : { patchDirectory }),
+            refs: 0,
+            closed: false,
+          };
+          sharedHosts.set(key, entry);
+          host.onExit(() => {
+            if (sharedHosts.get(key) === entry) sharedHosts.delete(key);
+            entry.closed = true;
+            if (entry.patchDirectory !== undefined) {
+              void rm(entry.patchDirectory, { recursive: true, force: true }).catch(() => undefined);
+            }
+          });
+          return entry;
+        } finally {
+          pendingHosts.delete(key);
+        }
+      })();
+      pendingHosts.set(key, pending);
+    }
+    const entry = await pending;
+    if (entry.closed || !entry.host.alive) {
+      const closingNow = closingHosts.get(key);
+      if (closingNow !== undefined) {
+        await closingNow.catch(() => undefined);
+        continue;
+      }
+      throw new DshError("The dsh web host exited during startup", "HOST_EXITED");
+    }
+    entry.refs += 1;
+    return entry;
+  }
+}
+
+function releaseSharedHost(entry: SharedHost): Promise<void> {
+  if (entry.closed) return Promise.resolve();
+  entry.refs -= 1;
+  if (entry.refs > 0) return Promise.resolve();
+  entry.closed = true;
+  if (sharedHosts.get(entry.key) === entry) sharedHosts.delete(entry.key);
+  const directory = entry.patchDirectory;
+  const closing = entry.host
+    .close()
+    .catch(() => undefined)
+    .then(async () => {
+      if (directory !== undefined) {
+        await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+  closingHosts.set(entry.key, closing);
+  void closing.finally(() => {
+    if (closingHosts.get(entry.key) === closing) closingHosts.delete(entry.key);
+  });
+  return closing;
+}
+
 function createConnection(
   launch: ProviderLaunch,
   negotiated: readonly string[],
@@ -256,7 +380,8 @@ function createConnection(
   let closed = false;
   let host: DshHost | undefined;
   let hostProfile: string | undefined;
-  let patchDirectory: string | undefined;
+  let hostIdentity: string | undefined;
+  let hostLease: SharedHost | undefined;
   let catalog: CatalogValue | null = null;
   /** Host-level operations (catalog, sessions, schedule.*, terminal.*) stay in order with each other. */
   let hostQueue = Promise.resolve();
@@ -285,6 +410,7 @@ function createConnection(
   }
 
   let eventsStream: StreamHandle | undefined;
+  let eventsReconnectStop: (() => void) | undefined;
   let eventsClientId: string | undefined;
   let eventsBlocked = false;
   /** S-02: the degradation message, so sessions opened after the block see it too. */
@@ -302,22 +428,25 @@ function createConnection(
    * outward-facing rows. The custom overlay is ADDITIVE — it must never switch
    * the isolation control off.
    */
-  async function isolationPatches(options: DshWebOptions, profile: string): Promise<string[]> {
+  async function isolationPatches(
+    options: DshWebOptions,
+    profile: string,
+  ): Promise<{ patches: string[]; patchDirectory?: string }> {
     const patches: string[] = [];
     if (options.patch !== undefined) patches.push(options.patch);
     const isolate = options.isolate ?? "auto";
-    if (isolate === false) return patches;
+    if (isolate === false) return { patches };
     const home = launch.env.DSH_HOME ?? join(homedir(), ".dsh");
     let text: string;
     try {
       text = await readFile(join(home, "profiles", profile, "cordis.patch.yml"), "utf8");
     } catch {
-      return patches;
+      return { patches };
     }
     const rows = OUTWARD_ROWS.filter((id) =>
       new RegExp(`(?:^|\\s)id:\\s*['"]?${id}['"]?\\s*$`, "mu").test(text),
     );
-    if (rows.length === 0) return patches;
+    if (rows.length === 0) return { patches };
     if (isolate === "auto" && connectivityDependent(text)) {
       // Surface-aware (S-03): on a relay/remote-transport profile the outward
       // rows can be the transport itself, so auto leaves them intact.
@@ -325,13 +454,18 @@ function createConnection(
         `[dsh-web] profile ${JSON.stringify(profile)} mounts a relay/remote transport row; ` +
           `outward rows left intact (isolate: auto)`,
       );
-      return patches;
+      return { patches };
     }
-    patchDirectory = await mkdtemp(join(tmpdir(), "paseo-dsh-web-"));
+    const patchDirectory = await mkdtemp(join(tmpdir(), "paseo-dsh-web-"));
     const file = join(patchDirectory, "isolate.yml");
-    await writeFile(file, rows.map((id) => `- id: ${id}\n  disabled: true\n`).join(""), "utf8");
+    try {
+      await writeFile(file, rows.map((id) => `- id: ${id}\n  disabled: true\n`).join(""), "utf8");
+    } catch (error) {
+      await rm(patchDirectory, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
     patches.push(file);
-    return patches;
+    return { patches, patchDirectory };
   }
 
   let hostStart: Promise<DshHost> | undefined;
@@ -365,37 +499,72 @@ function createConnection(
 
   async function ensureHostOnce(options: DshWebOptions): Promise<DshHost> {
     const profile = options.profile ?? "web";
+    const key = hostKey(launch, options, profile);
     if (host !== undefined) {
-      if (hostProfile !== profile && sessions.size > 0) {
+      if (host.alive && hostIdentity === key) return host;
+      if (sessions.size > 0) {
+        if (hostProfile !== profile) {
+          throw new DshError(
+            `This connection already runs the DSH host with profile ${JSON.stringify(hostProfile)}; ` +
+              `changing to ${JSON.stringify(profile)} needs a new agent connection`,
+            "PROFILE_LOCKED",
+          );
+        }
         throw new DshError(
-          `This connection already runs the DSH host with profile ${JSON.stringify(hostProfile)}; ` +
-            `changing to ${JSON.stringify(profile)} needs a new agent connection`,
+          `This connection already runs the DSH host for profile ${JSON.stringify(hostProfile)} ` +
+            "with different provider options; changing them needs a new agent connection",
           "PROFILE_LOCKED",
         );
       }
-      if (hostProfile === profile && host.alive) return host;
-      await host.close();
+      detachEvents();
+      catalog = null;
+      const previousLease = hostLease;
       host = undefined;
+      hostProfile = undefined;
+      hostIdentity = undefined;
+      hostLease = undefined;
+      if (previousLease !== undefined) await releaseSharedHost(previousLease);
     }
-    const patches = await isolationPatches(options, profile);
-    const started = await DshHost.start({
-      command: [launch.command, ...launch.args],
-      env: launch.env,
-      profile,
-      patches,
+    const startedLease = await acquireSharedHost(key, async () => {
+      const isolation = await isolationPatches(options, profile);
+      try {
+        const started = await DshHost.start({
+          command: [launch.command, ...launch.args],
+          env: launch.env,
+          profile,
+          patches: isolation.patches,
+        });
+        return {
+          host: started,
+          ...(isolation.patchDirectory === undefined
+            ? {}
+            : { patchDirectory: isolation.patchDirectory }),
+        };
+      } catch (error) {
+        if (isolation.patchDirectory !== undefined) {
+          await rm(isolation.patchDirectory, { recursive: true, force: true }).catch(() => undefined);
+        }
+        throw error;
+      }
     });
     if (closed) {
       // The connection closed while the host was booting: do not leak the child.
-      await started.close();
+      await releaseSharedHost(startedLease);
       throw new DshError("DSH connection is closed", "CONNECTION_CLOSED");
     }
-    host = started;
+    host = startedLease.host;
     hostProfile = profile;
+    hostIdentity = key;
+    hostLease = startedLease;
     logInboundContract();
-    openEvents(started);
-    started.onExit(() => {
-      if (host !== started) return;
+    openEvents(startedLease.host);
+    startedLease.host.onExit(() => {
+      if (host !== startedLease.host) return;
+      detachEvents();
       host = undefined;
+      hostProfile = undefined;
+      hostIdentity = undefined;
+      hostLease = undefined;
       catalog = null;
       for (const session of sessions.values()) {
         session.hostFailed("The dsh web host exited");
@@ -404,24 +573,37 @@ function createConnection(
       clearTerminalBridges();
       clearTerminalAttaches();
     });
-    return started;
+    return startedLease.host;
+  }
+
+  /** Drop this connection's interaction stream and reconnect state for the current host. */
+  function detachEvents(): void {
+    eventsReconnectStop?.();
+    eventsReconnectStop = undefined;
+    eventsStream?.cancel();
+    eventsStream = undefined;
+    eventsClientId = undefined;
+    eventSessions.clear();
   }
 
   /** The host's human-interaction channel: questions, plan review, approvals. */
   function openEvents(target: DshHost): void {
-    if (closed || eventsBlocked || eventsStream !== undefined) return;
+    if (closed || eventsBlocked || eventsStream !== undefined || target !== host) return;
     eventsClientId = undefined;
-    eventsStream = target.wire.open(
+    const handle = target.wire.open(
       "$events",
       {},
       {
         item: (value) => acceptEventFrame(value),
         end: () => {
+          if (eventsStream !== handle) return;
           eventsStream = undefined;
-          reopenEventsWhenConnected(target);
+          if (target === host && target.alive) reopenEventsWhenConnected(target);
         },
         error: (error) => {
+          if (eventsStream !== handle) return;
           eventsStream = undefined;
+          if (target !== host || !target.alive) return;
           // A peer without the answer interaction can never use this stream; a
           // reopen would just loop. The provider degrades to notices-only —
           // loudly (S-02): a silent degradation here reads as a dead
@@ -442,17 +624,23 @@ function createConnection(
         },
       },
     );
+    eventsStream = handle;
   }
 
   function reopenEventsWhenConnected(target: DshHost): void {
-    if (closed) return;
+    if (closed || target !== host || !target.alive) return;
+    eventsReconnectStop?.();
+    eventsReconnectStop = undefined;
     const stop = target.wire.onConnection((state) => {
       if (!state.connected) return;
       stop();
+      eventsReconnectStop = undefined;
       openEvents(target);
     });
+    eventsReconnectStop = stop;
     if (target.wire.connection.connected) {
       stop();
+      eventsReconnectStop = undefined;
       setTimeout(() => openEvents(target), 250).unref?.();
     }
   }
@@ -1191,12 +1379,15 @@ function createConnection(
     async close() {
       if (closed) return;
       closed = true;
-      // Stop the host first: wire.stop() aborts every in-flight unary call and
-      // terminates the child, so a request wedged on the host cannot hold
-      // daemon shutdown hostage for the full 120s wire timeout. Queued work
-      // then settles quickly; the short cap covers a handler stuck in a
-      // host-boot wait that the abort cannot reach.
-      const hostClosing = host?.close().catch(() => undefined);
+      detachEvents();
+      // Release the shared host before draining queues. The last holder's
+      // wire.stop() aborts every in-flight unary call and terminates the
+      // child, so a request wedged on the host cannot hold daemon shutdown
+      // hostage for the full 120s wire timeout. Queued work then settles
+      // quickly; the short cap covers a handler stuck in a host-boot wait that
+      // the abort cannot reach.
+      const hostClosing =
+        hostLease !== undefined ? releaseSharedHost(hostLease) : Promise.resolve();
       const queues = Promise.allSettled([...sessionQueues.values(), hostQueue]);
       await Promise.race([
         queues,
@@ -1208,13 +1399,14 @@ function createConnection(
       await hostClosing;
       await Promise.all([...sessions.values()].map((session) => session.close().catch(() => {})));
       sessions.clear();
+      eventSessions.clear();
       clearTerminalBridges();
       clearTerminalAttaches();
       listeners.clear();
       host = undefined;
-      if (patchDirectory !== undefined)
-        await rm(patchDirectory, { recursive: true, force: true }).catch(() => {});
-      patchDirectory = undefined;
+      hostProfile = undefined;
+      hostIdentity = undefined;
+      hostLease = undefined;
     },
   };
 }

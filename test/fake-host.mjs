@@ -2843,8 +2843,14 @@ server.listen(port, "127.0.0.1", () => {
 });
 
 process.on("SIGTERM", () => {
-  server.close();
-  process.exit(0);
+  const delayMs = Number(process.env.DSH_FAKE_SIGTERM_DELAY_MS ?? "0");
+  const exit = () => {
+    if (delayMs > 0) record("host-exit", { pid: process.pid });
+    server.close();
+    process.exit(0);
+  };
+  if (delayMs > 0) setTimeout(exit, delayMs);
+  else exit();
 });
 
 function decodeFrame(buffer) {
