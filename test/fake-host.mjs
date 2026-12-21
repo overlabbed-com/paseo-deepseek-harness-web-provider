@@ -2837,14 +2837,25 @@ server.on("upgrade", (req, socket) => {
   }
 });
 
-server.listen(port, "127.0.0.1", () => {
-  const actual = server.address().port;
-  process.stdout.write(`dsh web: http://127.0.0.1:${actual}/?token=${TOKEN}\n`);
-});
+const startDelayMs = Number(process.env.DSH_FAKE_START_DELAY_MS ?? "0");
+function listen() {
+  server.listen(port, "127.0.0.1", () => {
+    const actual = server.address().port;
+    process.stdout.write(`dsh web: http://127.0.0.1:${actual}/?token=${TOKEN}\n`);
+  });
+}
+if (startDelayMs > 0) setTimeout(listen, startDelayMs);
+else listen();
 
 process.on("SIGTERM", () => {
-  server.close();
-  process.exit(0);
+  const delayMs = Number(process.env.DSH_FAKE_SIGTERM_DELAY_MS ?? "0");
+  const exit = () => {
+    if (delayMs > 0) record("host-exit", { pid: process.pid });
+    server.close();
+    process.exit(0);
+  };
+  if (delayMs > 0) setTimeout(exit, delayMs);
+  else exit();
 });
 
 function decodeFrame(buffer) {

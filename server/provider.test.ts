@@ -101,98 +101,119 @@ async function harness(
     events.push(event);
   });
 
-  async function wait(predicate: (event: TestEvent) => boolean, timeout = 10_000) {
-    const started = Date.now();
-    for (;;) {
-      const found = events.find(predicate);
-      if (found !== undefined) return found;
-      if (Date.now() - started > timeout) {
-        throw new Error(
-          `Expected event missing; saw: ${events.map((event) => event.type).join(", ")}`,
+  function attach(conn: ProviderConnection, stream: TestEvent[]) {
+    async function wait(predicate: (event: TestEvent) => boolean, timeout = 10_000) {
+      const started = Date.now();
+      for (;;) {
+        const found = stream.find(predicate);
+        if (found !== undefined) return found;
+        if (Date.now() - started > timeout) {
+          throw new Error(
+            `Expected event missing; saw: ${stream.map((event) => event.type).join(", ")}`,
+          );
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+
+    async function send(input: ProviderInput) {
+      await conn.send(input);
+    }
+
+    async function request(input: ProviderInput) {
+      await send(input);
+      if ("requestId" in input) {
+        await wait(
+          (event) =>
+            "requestId" in event &&
+            event.requestId === input.requestId &&
+            (event.type === "request.completed" ||
+              event.type === "request.failed" ||
+              event.type === "session.ready" ||
+              event.type === "catalog"),
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 10));
     }
-  }
 
-  async function send(input: ProviderInput) {
-    await connection.send(input);
-  }
+    async function open(
+      sessionId = "s",
+      mode?: string,
+      modelConfig?: { model?: string; thinkingOption?: string },
+    ) {
+      await request({
+        type: "session.open",
+        requestId: `open-${String(stream.length)}`,
+        sessionId,
+        history: "skip",
+        config: {
+          cwd,
+          env: {},
+          settings: {},
+          mcpServers: {},
+          persist: true,
+          ...(mode === undefined ? {} : { mode }),
+          ...(modelConfig ?? {}),
+        },
+      });
+    }
 
-  async function request(input: ProviderInput) {
-    await send(input);
-    if ("requestId" in input) {
+    async function prompt(text: string, sessionId = "s") {
+      const clientMessageId = `prompt-${String(stream.length)}`;
+      await send({
+        type: "session.prompt",
+        sessionId,
+        prompt: {
+          clientMessageId,
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text }] },
+        },
+      });
       await wait(
         (event) =>
-          "requestId" in event &&
-          event.requestId === input.requestId &&
-          (event.type === "request.completed" ||
-            event.type === "request.failed" ||
-            event.type === "session.ready" ||
-            event.type === "catalog"),
+          event.type === "session.prompt_result" && event.clientMessageId === clientMessageId,
       );
+      return clientMessageId;
     }
+
+    async function command(name: string, argumentsText: string, sessionId = "s") {
+      const clientMessageId = `command-${String(stream.length)}`;
+      await send({
+        type: "session.prompt",
+        sessionId,
+        prompt: {
+          clientMessageId,
+          delivery: "auto",
+          input: { type: "command", name, arguments: argumentsText },
+        },
+      });
+      await wait(
+        (event) =>
+          event.type === "session.prompt_result" && event.clientMessageId === clientMessageId,
+      );
+      return clientMessageId;
+    }
+
+    return { connection: conn, events: stream, wait, send, request, open, prompt, command };
   }
 
-  async function open(
-    sessionId = "s",
-    mode?: string,
-    modelConfig?: { model?: string; thinkingOption?: string },
-  ) {
-    await request({
-      type: "session.open",
-      requestId: `open-${String(events.length)}`,
-      sessionId,
-      history: "skip",
-      config: {
-        cwd,
-        env: {},
-        settings: {},
-        mcpServers: {},
-        persist: true,
-        ...(mode === undefined ? {} : { mode }),
-        ...(modelConfig ?? {}),
-      },
+  const primary = attach(connection, events);
+
+  async function connectPeer() {
+    const peer = await provider.connect({
+      versions: [1],
+      capabilities: PROVIDER_CAPABILITIES,
+      launch,
     });
-  }
-
-  async function prompt(text: string, sessionId = "s") {
-    const clientMessageId = `prompt-${String(events.length)}`;
-    await send({
-      type: "session.prompt",
-      sessionId,
-      prompt: {
-        clientMessageId,
-        delivery: "auto",
-        input: { type: "message", content: [{ type: "text", text }] },
-      },
+    connections.push(peer);
+    const peerEvents: TestEvent[] = [];
+    peer.onEvent((event) => {
+      ProviderEventSchema.parse(event);
+      peerEvents.push(event);
     });
-    await wait(
-      (event) =>
-        event.type === "session.prompt_result" && event.clientMessageId === clientMessageId,
-    );
-    return clientMessageId;
+    return attach(peer, peerEvents);
   }
 
-  async function command(name: string, argumentsText: string, sessionId = "s") {
-    const clientMessageId = `command-${String(events.length)}`;
-    await send({
-      type: "session.prompt",
-      sessionId,
-      prompt: {
-        clientMessageId,
-        delivery: "auto",
-        input: { type: "command", name, arguments: argumentsText },
-      },
-    });
-    await wait(
-      (event) =>
-        event.type === "session.prompt_result" && event.clientMessageId === clientMessageId,
-    );
-    return clientMessageId;
-  }
-
-  return { connection, events, wait, send, request, open, prompt, command, cwd };
+  return { ...primary, cwd, connectPeer };
 }
 
 /**
@@ -1298,6 +1319,122 @@ describe("dsh-web provider", () => {
     await open();
     await request({ type: "session.close", requestId: "close-1", sessionId: "s" });
     await wait((event) => event.type === "session.closed");
+  });
+
+  it("shares one host across provider connections after a client replacement", async () => {
+    const h = await harness();
+    await h.open("old");
+    await h.prompt("before the provider reload", "old");
+    await h.request({ type: "session.close", requestId: "idle-close", sessionId: "old" });
+    await h.wait((event) => event.type === "session.closed" && event.sessionId === "old");
+
+    const peer = await h.connectPeer();
+    await peer.request({
+      type: "session.open",
+      requestId: "peer-reopen",
+      sessionId: "reopened",
+      history: "skip",
+      config: { cwd: h.cwd, env: {}, settings: {}, mcpServers: {}, persist: true },
+      persistence: { version: 1, data: { sessionId: "session-fake-1" } },
+    });
+    await peer.prompt("after the provider reload", "reopened");
+    expect(
+      (await recordedRequests(h.cwd)).filter((entry) => entry.method === "host-argv"),
+    ).toHaveLength(1);
+
+    await h.connection.close();
+    await peer.prompt("after the old connection closed", "reopened");
+    expect(
+      (await recordedRequests(h.cwd)).filter((entry) => entry.method === "host-argv"),
+    ).toHaveLength(1);
+  });
+
+  it("moves its interaction stream to the replacement host while a peer keeps the old host", async () => {
+    const h = await harness();
+    await h.open("warm");
+    await h.request({ type: "session.close", requestId: "close-warm", sessionId: "warm" });
+    await h.wait((event) => event.type === "session.closed" && event.sessionId === "warm");
+    const peer = await h.connectPeer();
+    await peer.open("peer-warm");
+
+    await h.request({
+      type: "session.open",
+      requestId: "relay-open",
+      sessionId: "relay-1",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { profile: "relay", isolate: false },
+      },
+    });
+    await h.prompt("please ask-question", "relay-1");
+    const ask = await h.wait(
+      (event) => event.type === "session.permission" && event.request.kind === "question",
+      5_000,
+    );
+    expect(ask.request.kind).toBe("question");
+  });
+
+  it("waits for the previous host to exit before starting its replacement", async () => {
+    const h = await harness({ env: { DSH_FAKE_SIGTERM_DELAY_MS: "200" } });
+    await h.open("old");
+    const closing = h.connection.close();
+    const peer = await h.connectPeer();
+    await peer.open("new");
+    await closing;
+    const events = (await recordedRequests(h.cwd))
+      .filter((entry) => entry.method === "host-argv" || entry.method === "host-exit")
+      .map((entry) => entry.method);
+    expect(events).toEqual(["host-argv", "host-exit", "host-argv"]);
+  });
+
+  it("restarts the host when same-profile provider options change after the last session closes", async () => {
+    const h = await harness();
+    await h.open("warm");
+    await h.request({ type: "session.close", requestId: "close-warm-opt", sessionId: "warm" });
+    await h.wait((event) => event.type === "session.closed" && event.sessionId === "warm");
+    await h.request({
+      type: "session.open",
+      requestId: "isolated-open",
+      sessionId: "isolated",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { isolate: false },
+      },
+    });
+    const rows = (await recordedRequests(h.cwd)).filter((entry) => entry.method === "host-argv");
+    expect(rows).toHaveLength(2);
+  });
+
+  it("does not let an option-bearing open join the optionless eager warm boot", async () => {
+    const h = await harness({ env: { DSH_FAKE_START_DELAY_MS: "150" } });
+    await h.request({
+      type: "session.open",
+      requestId: "relay-immediate",
+      sessionId: "relay-1",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { profile: "relay", isolate: false },
+      },
+    });
+    const rows = (await recordedRequests(h.cwd)).filter((entry) => entry.method === "host-argv");
+    const lastArgv = rows.at(-1)?.argv as string[];
+    expect(lastArgv).toContain("--profile");
+    expect(lastArgv).toContain("relay");
   });
 
   it("degrades loudly when the host refuses the interaction channel (S-02)", async () => {
