@@ -277,6 +277,16 @@ async function recordedRequests(home: string) {
 }
 
 describe("dsh-web provider", () => {
+  it("registers the Paseo Installation contract and official links", () => {
+    const registration = createDshWebProvider();
+    expect(registration.installation).toBeDefined();
+    expect(registration.installation?.installUrl).toBe("https://deepseek.com/harness");
+    expect(registration.installation?.updateUrl).toBe("https://deepseek.com/harness");
+    expect(typeof registration.installation?.inspect).toBe("function");
+    expect(typeof registration.installation?.checkForUpdates).toBe("function");
+    expect(typeof registration.installation?.update).toBe("function");
+  });
+
   it("advertises image prompts and encodes them as DSH image blocks", async () => {
     const { connection } = await harness();
     expect(connection.capabilities).toContain("prompt.image");
@@ -2429,6 +2439,20 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     expect(ids).not.toContain("session-archived");
   });
 
+  it("keeps archived ids filtered against a DSH 0.4 workspace baseline with environments frames", async () => {
+    const { send, wait } = await harness({ env: { FAKE_DSH_04_SHAPES: "1" } });
+    await send({ type: "sessions", requestId: "list-env04" });
+    const event = await wait(
+      (event) => event.type === "sessions" && event.requestId === "list-env04",
+    );
+    if (event.type !== "sessions") throw new Error("wrong event");
+    const ids = event.sessions.map(
+      (session: any) => (session.persistence.data as { sessionId?: unknown }).sessionId,
+    );
+    expect(ids).toContain("session-alpha");
+    expect(ids).not.toContain("session-archived");
+  });
+
   it("falls back to title matching when the host disables session/search", async () => {
     const { send, wait } = await harness({ env: { DSH_FAKE_FAIL_ENDPOINTS: "session/search" } });
     await send({ type: "sessions", requestId: "search-2", query: "migration" });
@@ -2680,10 +2704,12 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     expect(childId).toMatch(/^session-fake-child-\d+$/);
     expect(childId).not.toBe("session-fake-1");
 
-    // The provider forked at exactly the token boundary.
+    // The provider forked at exactly the token boundary. DSH 0.4.0-alpha.1
+    // removed the `origin` parameter, so the request must not carry it.
     const records = await recordedRequests(cwd);
     const fork = records.find((entry: any) => entry.method === "session/fork");
     expect(fork).toMatchObject({ sessionId: "session-fake-1", atSeq: second.revertToken, childId });
+    expect(fork).not.toHaveProperty("origin");
 
     // The conversation continues on the child, not the pre-revert session.
     await prompt("after rewind");
@@ -3366,6 +3392,46 @@ describe("dsh-web provider: Phase 3 schedules (D-07)", () => {
       patch: { active: true },
     });
     expect(sent["schedule/run"]).toEqual({ id: "sched-fake-1" });
+  });
+
+  it("forwards schedule target.create.workspaceId unchanged and keeps cwd opaque", async () => {
+    const { connection, wait, cwd } = await harness();
+    const workspaceRequest = {
+      title: "Workspace-targeted task",
+      prompt: "hello",
+      timing: { kind: "after", after_seconds: 60 },
+      target: { kind: "new_once", create: { workspaceId: "ws-exact-123" } },
+    };
+    const cwdRequest = {
+      title: "Cwd-targeted task",
+      prompt: "hello",
+      timing: { kind: "after", after_seconds: 60 },
+      target: { kind: "new_once", create: { cwd: "/tmp/ungrouped-dir" } },
+    };
+    for (const [requestId, request] of [
+      ["sched-workspace-id", workspaceRequest],
+      ["sched-cwd-opaque", cwdRequest],
+    ] as const) {
+      await connection.send({
+        type: "schedule.create",
+        requestId,
+        request,
+      } as unknown as ProviderInput);
+      const settled = await wait(
+        (event) =>
+          "requestId" in event &&
+          event.requestId === requestId &&
+          (event.type === "request.completed" || event.type === "request.failed"),
+      );
+      expect(settled.type).toBe("request.completed");
+    }
+    const rows = await recordedRequests(cwd);
+    const creates = rows.filter((row) => row.method === "schedule/create");
+    expect(creates).toHaveLength(2);
+    expect(creates[0]?.request).toEqual(workspaceRequest);
+    expect((creates[0]?.request as any).target.create.workspaceId).toBe("ws-exact-123");
+    expect(creates[1]?.request).toEqual(cwdRequest);
+    expect(creates[1]?.request).not.toHaveProperty("target.create.workspaceId");
   });
 
   it("surfaces wire refusals as request.failed, never as a pretend success", async () => {
@@ -4152,8 +4218,8 @@ describe("dsh-web provider: the boot-time contract line (PC-17) and the frames c
       line = lines[0] ?? "";
       // The text and the numbers come from the declaration (internal/inbound.ts);
       // this test only proves the wiring and the shape of one line.
-      expect(line).toContain("30 verbs");
-      expect(line).toContain("12 declared by @getpaseo/plugin");
+      expect(line).toContain("31 verbs");
+      expect(line).toContain("13 declared by @getpaseo/plugin");
       expect(line).toContain("18 provider-owned");
       expect(line).toContain(`written against @getpaseo/plugin ${INBOUND_CONTRACT_PLUGIN_VERSION}`);
       expect(line.split("\n")).toHaveLength(1);

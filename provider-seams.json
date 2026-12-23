@@ -13,6 +13,9 @@
     "agentPresets/composed": [
       "internal/session.ts"
     ],
+    "agentPresets/label": [
+      "internal/session.ts"
+    ],
     "agentPresets/list": [
       "internal/session.ts",
       "provider.ts"
@@ -84,6 +87,9 @@
       "internal/session.ts"
     ],
     "session/rename": [
+      "internal/session.ts"
+    ],
+    "session/resumeQueue": [
       "internal/session.ts"
     ],
     "session/search": [
@@ -209,6 +215,18 @@
     ]
   },
   "references": {
+    "$CONFIG": [
+      "internal/launcher.ts"
+    ],
+    "$NODE": [
+      "internal/launcher.ts"
+    ],
+    "$value": [
+      "internal/launcher.ts"
+    ],
+    "approval/request": [
+      "internal/session.ts"
+    ],
     "gateway/interactions-forbidden": [
       "provider.ts"
     ],

@@ -1390,7 +1390,12 @@ function dispatchSession(method, request, res, rpcId) {
       child.seeded = true;
       child.preset = source.preset;
       child.permission = source.permission;
-      void record("session/fork", { sessionId: request.sessionId, atSeq: boundary ?? null, childId });
+      void record("session/fork", {
+        sessionId: request.sessionId,
+        atSeq: boundary ?? null,
+        childId,
+        ...(Object.prototype.hasOwnProperty.call(request, "origin") ? { origin: request.origin } : {}),
+      });
       ok(res, rpcId, { sessionId: childId });
       return;
     }
@@ -2730,6 +2735,38 @@ server.on("upgrade", (req, socket) => {
               details: {},
             },
           });
+          return;
+        }
+        if (process.env.FAKE_DSH_04_SHAPES === "1") {
+          // DSH 0.4.0-alpha.1 workspace/follow: incremental environment frames
+          // around a baseline that now carries `environments` alongside the
+          // still-required `archivedSessionIds`.
+          send(stream, {
+            type: "environment",
+            environment: {
+              environmentId: "env-fake-default",
+              resources: [{ kind: "dir", path: "/tmp" }],
+              createdAt: "2026-12-23T00:00:00.000Z",
+              updatedAt: "2026-12-23T00:00:00.000Z",
+            },
+          });
+          send(stream, {
+            type: "baseline",
+            value: {
+              items: [],
+              environments: [
+                {
+                  environmentId: "env-fake-default",
+                  resources: [{ kind: "dir", path: "/tmp" }],
+                  createdAt: "2026-12-23T00:00:00.000Z",
+                  updatedAt: "2026-12-23T00:00:00.000Z",
+                },
+              ],
+              archivedSessionIds: [...archivedIds],
+              pinnedSessionIds: [],
+            },
+          });
+          send(stream, { type: "environmentRemoved", environmentId: "env-fake-old" });
           return;
         }
         send(stream, {

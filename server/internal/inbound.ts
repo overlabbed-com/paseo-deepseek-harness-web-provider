@@ -317,7 +317,7 @@ export function assertInbound<T extends { type: string }>(input: T): void {
  * renames a verb or a field arrives as a line at host start instead of as a
  * half-working feature. Bump it when the union below is re-measured.
  */
-export const INBOUND_CONTRACT_PLUGIN_VERSION = "0.16.0";
+export const INBOUND_CONTRACT_PLUGIN_VERSION = "0.22.4";
 
 /**
  * The verbs Paseo's OWN ProviderInput union declares, restated because a union
@@ -343,6 +343,7 @@ export const PASEO_DECLARED_VERBS = [
   "session.unarchive",
   "session.can_stop_runtime",
   "session.close",
+  "request.cancel",
 ] as const satisfies readonly ProviderInput["type"][];
 
 /** A union verb this list does not carry makes the alias below unsatisfiable. */

@@ -10,11 +10,16 @@ export interface JobRow {
   id: string;
   kind: string;
   label: string;
+  /** DSH 0.4.0-alpha.1 additive field: UI heading when present. */
+  description?: string;
+  /** DSH 0.4.0-alpha.1 additive field: true while a foreground caller awaits the job. */
+  attached?: boolean;
   owner?: string;
   outputLimitBytes?: number;
   status: "running" | "stopping" | "completed" | "killed" | "failed";
   progress?: string;
   detail?: string;
+  exitCode?: number;
   startedAt: number;
   finishedAt?: number;
   output: { total: number; earliest: number; spillPaths?: string[] };
@@ -146,6 +151,8 @@ export async function killJob(
 export function isJobRow(value: unknown): value is JobRow {
   if (typeof value !== "object" || value === null) return false;
   const row = value as Record<string, unknown>;
+  // `attached` and `description` are additive and optional; their presence
+  // must never drop a row, and both survive on the returned object.
   return (
     typeof row.id === "string" &&
     typeof row.kind === "string" &&

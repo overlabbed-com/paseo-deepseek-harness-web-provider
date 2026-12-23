@@ -124,6 +124,7 @@ if [ -z "\${HOME:-}" ]; then
 fi
 
 PASEO_HOME="\${PASEO_HOME:-$HOME/.paseo}"
+export PASEO_HOME
 CONFIG="$PASEO_HOME/config.json"
 
 configured_dir() {

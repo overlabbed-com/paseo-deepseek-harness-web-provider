@@ -92,3 +92,113 @@ describe("dsh-web-host.sh --version (finding 17)", () => {
     expect(result.stdout.trim()).toBe("1.2.3");
   });
 });
+
+
+function writePlist(bundle: string, version: string): void {
+  mkdirSync(join(bundle, "Contents"), { recursive: true });
+  writeFileSync(
+    join(bundle, "Contents", "Info.plist"),
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      "<key>CFBundleShortVersionString</key>",
+      `<string>${version}</string>`,
+      "</dict></plist>",
+      "",
+    ].join("\n"),
+  );
+}
+
+function makeManagedBundle(root: string, version: string): string {
+  const bundle = join(
+    root,
+    "plugin-data",
+    "dsh-web-provider",
+    "runtimes",
+    version,
+    "DeepSeek Harness.app",
+  );
+  writePlist(bundle, version);
+  mkdirSync(join(bundle, "Contents", "Resources"), { recursive: true });
+  writeFileSync(join(bundle, "Contents", "Resources", "app.asar"), "asar", "utf8");
+  return bundle;
+}
+
+describe("dsh-web-host.sh managed runtime precedence", () => {
+  it("prefers a valid managed current pointer over an explicit unset bundle and the Desktop app", () => {
+    const dir = tempDir();
+    makeManagedBundle(join(dir, ".paseo"), "9.9.9");
+    writeFileSync(
+      join(dir, ".paseo", "plugin-data", "dsh-web-provider", "runtimes", "current"),
+      "9.9.9\n",
+      "utf8",
+    );
+    const result = probe({
+      HOME: join(dir, "unused-home"),
+      PASEO_HOME: join(dir, ".paseo"),
+      DSH_BIN: join(dir, "missing-dsh"),
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("9.9.9");
+  });
+
+  it("lets an explicit DSH_APP_BUNDLE override win over the managed pointer", () => {
+    const dir = tempDir();
+    makeManagedBundle(join(dir, ".paseo"), "9.9.9");
+    writeFileSync(
+      join(dir, ".paseo", "plugin-data", "dsh-web-provider", "runtimes", "current"),
+      "9.9.9\n",
+      "utf8",
+    );
+    const override = join(dir, "Override.app");
+    writePlist(override, "7.7.7");
+    const result = probe({
+      HOME: join(dir, "unused-home"),
+      PASEO_HOME: join(dir, ".paseo"),
+      DSH_APP_BUNDLE: override,
+      DSH_BIN: join(dir, "missing-dsh"),
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("7.7.7");
+  });
+
+  it("warns and falls through when the managed pointer is invalid or names a missing bundle", () => {
+    const dir = tempDir();
+    const runtimeRoot = join(dir, ".paseo", "plugin-data", "dsh-web-provider", "runtimes");
+    mkdirSync(runtimeRoot, { recursive: true });
+    for (const pointer of ["../../evil", "9.9.9\n"]) {
+      writeFileSync(join(runtimeRoot, "current"), pointer, "utf8");
+      const result = probe({
+        HOME: join(dir, "unused-home"),
+        PASEO_HOME: join(dir, ".paseo"),
+        DSH_BIN: join(dir, "missing-dsh"),
+      });
+      expect(result.stderr).toContain("ignoring invalid managed runtime pointer");
+      // On this host the hardcoded Desktop app exists; on a host without it
+      // the warning path ends with the documented failure. Either way the
+      // launcher must not report the invalid managed version.
+      expect(result.stdout.trim()).not.toContain("evil");
+      expect(result.stdout.trim()).not.toBe("9.9.9");
+    }
+  });
+
+  it("falls back to dsh on PATH for boot when the explicit bundle has no app.asar", () => {
+    const dir = tempDir();
+    const bin = join(dir, "dsh");
+    writeFileSync(bin, '#!/bin/sh\necho "booted:$*"\n', { mode: 0o755 });
+    chmodSync(bin, 0o755);
+    const result = spawnSync(script, ["web", "--profile", "web"], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: dir,
+        PASEO_HOME: join(dir, ".paseo"),
+        DSH_APP_BUNDLE: join(dir, "No App.app"),
+        DSH_BIN: bin,
+      },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("booted:web --profile web");
+  });
+});

@@ -15,16 +15,16 @@ side is this document.
 
 | Surface | Direction | Count | Defined by |
 | --- | --- | --- | --- |
-| Paseo → provider | Paseo calls in | 30 verbs | Paseo for 12, this provider for 18 |
-| provider → DSH | the provider calls out | 39 wire routes | DSH's descriptor table + the internal gateway events |
+| Paseo → provider | Paseo calls in | 31 verbs | Paseo for 13, this provider for 18 |
+| provider → DSH | the provider calls out | 41 wire routes | DSH's descriptor table + the internal gateway events |
 | provider → Paseo | the provider pushes back | events and frames | this provider |
 
-## Surface 1 — the 30 verbs Paseo sends
+## Surface 1 — the 31 verbs Paseo sends
 
 `dispatch()` in `server/provider.ts` is the single entry point. Its `case` labels
 are the complete set.
 
-### Twelve with a Paseo contract
+### Thirteen with a Paseo contract
 
 Paseo's plugin SDK (software development kit) declares these in
 `@getpaseo/plugin`, in the `ProviderInput` union of `dist/server/provider.d.ts`. A change on Paseo's side meets a compile
@@ -44,6 +44,7 @@ error here, which is the property worth having.
 | `session.permission` | answer a permission request |
 | `session.revert` | rewind |
 | `session.can_stop_runtime` | whether the daemon may stop this agent |
+| `request.cancel` | stop work for a request Paseo stopped waiting for; this provider does not advertise the capability, so Paseo does not send it and the handler is a no-op |
 
 ### Eighteen with no contract
 
@@ -73,18 +74,18 @@ one where it enters `dispatch()`, so a malformed payload fails with the verb and
 the field named. The declaration and its conformance tests live in
 `server/internal/inbound.ts`.
 
-## Surface 2 — the 39 seams the provider sends to DSH
+## Surface 2 — the 41 seams the provider sends to DSH
 
-Thirty-one are request and response, opened with `wire.call`. Eight are
+Thirty-three are request and response, opened with `wire.call`. Eight are
 streams, opened with `wire.open`. `provider-seams.json` is the machine-readable
 copy of this map and the seam gate reads it; regenerate it with
 `node tools/surface/provider-seams.mjs` rather than editing it.
 
 | Namespace | Seams | Owner |
 | --- | --- | --- |
-| `session` | 13 | `internal/session.ts`, `provider.ts` |
+| `session` | 14 | `internal/session.ts`, `provider.ts` |
 | `terminal` | 5 | `terminal-panel.ts`, `provider.ts` |
-| `agentPresets` | 3 | `internal/session.ts`, `provider.ts` |
+| `agentPresets` | 4 | `internal/session.ts`, `provider.ts` |
 | `job` | 3 | `internal/jobs.ts` |
 | `commands` | 2 | `internal/session.ts` |
 | `permissionPresets` | 2 | `internal/session.ts` |
@@ -94,11 +95,18 @@ copy of this map and the seam gate reads it; regenerate it with
 Streams: `session/follow`, `workspace/follow`, `job/follow`, `job/list`,
 `session/observeProjections`, `terminal/attach`, `terminal/watch`, `$events`.
 
+DSH 0.4.0-alpha.1 adoption: `agentPresets/label` (called by
+`internal/session.ts` when a recorded preset is absent from the filtered
+roster) and `session/resumeQueue` (called once when an adopted idle Session
+still has queued or pending input) are listed in `provider-seams.json`.
+Removed endpoints (`session/page`, `execHostOption/*` removed methods and the
+old `forgePanel` worktree methods) are absent from the inventory.
+
 The two `$`-prefixed names (`$events`, `$events/result`) are internal routes, not
 typert host methods: they ride the gateway's own event channel and no DSH package
 publishes a descriptor for them. The scanner (`tools/surface/lib/seams.mjs`)
 matches `$`-prefixed route names too, so both are in `provider-seams.json`
-(39 methods: 37 DSH methods plus these two internal routes) and a rename of
+(41 methods: 39 DSH methods plus these two internal routes) and a rename of
 either is flagged like any other seam.
 
 ### One seam is a deliberate fallback
