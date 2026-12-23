@@ -24,6 +24,7 @@ import {
 } from "./internal/catalog.js";
 import { DshHost } from "./internal/host.js";
 import { assertInbound, inboundContractReport } from "./internal/inbound.js";
+import { createDshInstallation } from "./internal/installation.js";
 import { launcherCommand } from "./internal/launcher.js";
 import { scheduleWirePayload, summarizeScheduleCatalog } from "./internal/schedules.js";
 import { Session, persistenceSchema, type SubagentEntry } from "./internal/session.js";
@@ -204,6 +205,7 @@ export function createDshWebProvider(): ProviderRegistration {
     // 10 GB heap ceiling; the vendor `dsh` CLI is Electron-as-node, capped at
     // 4192 MB, which aborted the shared host and every attached session.
     command: [launcherCommand()],
+    installation: createDshInstallation(),
     description:
       "DeepSeek Harness over a local dsh web host — native /goal, /plan and the host's command list",
     async getCatalogCacheKey({ launch }) {
@@ -1059,6 +1061,13 @@ function createConnection(
         const session = sessions.get(input.sessionId);
         if (session !== undefined) await session.close();
         emit({ type: "request.completed", requestId: input.requestId });
+        return;
+      }
+      case "request.cancel": {
+        // SDK 0.22.4 declares this verb; the provider does not advertise the
+        // `request.cancel` capability, so Paseo does not send it. If one
+        // arrives anyway, Paseo already stopped waiting and ignores late
+        // events for the request; there is no tracked work to abort here.
         return;
       }
       case "schedule.catalog":

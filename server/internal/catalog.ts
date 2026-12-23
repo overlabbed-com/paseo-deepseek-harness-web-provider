@@ -79,16 +79,55 @@ export function presetsFromHost(raw: unknown): PresetEntry[] {
   return presets;
 }
 
-/** Presets → Paseo modes, keeping the host's order and naming the current one. */
+/**
+ * Parse `agentPresets/label`'s `{id, name?, description?} | null` into a mode
+ * entry. Returns undefined for null/malformed answers; callers fall back to the
+ * recorded id as label. The recorded id is always kept as the mode id.
+ */
+export function presetLabelFromHost(id: string, raw: unknown): PresetEntry | undefined {
+  if (!isRecord(raw)) return undefined;
+  const name = typeof raw.name === "string" && raw.name.trim() !== "" ? raw.name.trim() : id;
+  const description =
+    typeof raw.description === "string" && raw.description.trim() !== ""
+      ? raw.description.trim()
+      : undefined;
+  return {
+    id,
+    label: name,
+    ...(description === undefined ? {} : { description }),
+    isDefault: false,
+  };
+}
+
+/**
+ * Presets → Paseo modes, keeping the host's order and naming the current one.
+ * `fallback` describes a recorded preset missing from the filtered roster: it
+ * is appended as a mode and reported as current instead of silently relabeling
+ * the Session as the default preset.
+ */
 export function modesFromPresets(
   presets: readonly PresetEntry[],
   current: string | undefined,
+  fallback?: PresetEntry,
 ): { modes: ProviderMode[]; mode: string | undefined } {
   const modes = presets.map((preset) => ({
     id: preset.id,
     label: preset.label,
     ...(preset.description === undefined ? {} : { description: preset.description }),
   }));
+  const hasRecorded = current !== undefined && presets.some((preset) => preset.id === current);
+  const useFallback = !hasRecorded && fallback !== undefined && fallback.id === current;
+  if (
+    fallback !== undefined &&
+    !modes.some((mode) => mode.id === fallback.id) &&
+    (useFallback || current === undefined)
+  ) {
+    modes.push({
+      id: fallback.id,
+      label: fallback.label,
+      ...(fallback.description === undefined ? {} : { description: fallback.description }),
+    });
+  }
   // The plan switch is advertised as a mode so restricted consumers (Agent
   // Observatory's read-only analysis, Paseo's create screen) can pin it; the
   // session maps the id back to the `/plan` toggle.
@@ -97,10 +136,12 @@ export function modesFromPresets(
     label: "Plan",
     description: "Explore and design before implementing; mutations wait for plan approval",
   });
-  const mode =
-    current !== undefined && presets.some((preset) => preset.id === current)
-      ? current
-      : presets.find((preset) => preset.isDefault)?.id;
+  let mode: string | undefined;
+  if (hasRecorded) mode = current;
+  else if (useFallback) mode = fallback.id;
+  else if (current === undefined && fallback !== undefined && fallback.id !== PLAN_MODE_ID) {
+    mode = fallback.id;
+  } else mode = presets.find((preset) => preset.isDefault)?.id;
   return { modes, mode };
 }
 

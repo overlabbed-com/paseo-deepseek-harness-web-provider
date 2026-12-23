@@ -15,7 +15,13 @@ export const SCHEDULE_BARE_METHODS = new Set([
   "schedule/deliveryLimits",
 ]);
 
-/** Wire payload for a provider schedule verb. */
+/**
+ * Wire payload for a provider schedule verb. The request is opaque and
+ * forwarded unchanged: DSH 0.4.0-alpha.1 accepts `target.create.workspaceId`
+ * to attach a created Session to a workspace, while `target.create.cwd` is
+ * forwarded but creates a Session belonging to no workspace (no workspace is
+ * looked up by cwd). The provider does not add either field itself.
+ */
 export function scheduleWirePayload(
   method: string,
   input: { request?: Json },

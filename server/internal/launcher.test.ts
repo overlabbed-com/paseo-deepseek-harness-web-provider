@@ -208,6 +208,24 @@ describe("ensureStableLauncher", () => {
     expect(out.trim()).toBe("resolved:--version");
   });
 
+  it("exports PASEO_HOME so the tracked launcher resolves the same runtime store", () => {
+    const base = scratch();
+    const checkout = join(base, "plugins", "dsh-web-provider", "uuid-1", "checkout");
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    writeFileSync(
+      join(checkout, "scripts", "dsh-web-host.sh"),
+      '#!/bin/sh\nprintf "paseo=%s\\n" "$PASEO_HOME"\n',
+      { mode: 0o755 },
+    );
+    writeConfig(base, checkout);
+    const stub = ensureStableLauncher(base) as string;
+    const out = execFileSync("/bin/sh", [stub], {
+      env: { PASEO_HOME: base, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+      encoding: "utf8",
+    });
+    expect(out.trim()).toBe(`paseo=${base}`);
+  });
+
   it("follows config.json to a new checkout after an update replaces the directory", () => {
     const base = scratch();
     const first = join(base, "plugins", "dsh-web-provider", "uuid-1", "checkout");

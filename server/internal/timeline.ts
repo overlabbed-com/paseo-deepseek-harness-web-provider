@@ -141,11 +141,13 @@ export const NAMED_TOOLS: Record<
   // events (not a host tool call), keyed on the registry's job id. `output`
   // carries the settled terminal reason ("exit code: 3", a kill reason).
   background_job: (fields, output) => {
-    const label = scalar(fields, ["label"]) ?? "…";
+    // DSH 0.4.0-alpha.1: a non-empty description is the card heading; older
+    // hosts and jobs without one keep the label.
+    const heading = scalar(fields, ["description", "label"]) ?? "…";
     const settled = output === undefined || output === "" ? undefined : preview(output);
     return plainText(
       "Background job",
-      settled === undefined ? label : `${label} — ${settled}`,
+      settled === undefined ? heading : `${heading} — ${settled}`,
       "square_terminal",
     );
   },

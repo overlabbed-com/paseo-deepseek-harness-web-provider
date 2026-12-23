@@ -252,14 +252,14 @@ describe("inboundContractReport: the contract the provider asserts at boot (PC-1
     const report = inboundContractReport(INBOUND_CONTRACT_PLUGIN_VERSION);
     expect(report.level).toBe("info");
     expect(report.line).toBe(
-      "[dsh-web] inbound contract: 30 verbs — 12 declared by @getpaseo/plugin, " +
-        "18 provider-owned; written against @getpaseo/plugin 0.16.0",
+      "[dsh-web] inbound contract: 31 verbs — 13 declared by @getpaseo/plugin, " +
+        "18 provider-owned; written against @getpaseo/plugin 0.22.4",
     );
     expect(report.line.split("\n")).toHaveLength(1);
     // The same numbers the declarations carry, so the literal above cannot be
     // left behind by an edit to either list.
-    expect(INBOUND_HANDLED_COUNT).toBe(30);
-    expect(PASEO_DECLARED_VERBS).toHaveLength(12);
+    expect(INBOUND_HANDLED_COUNT).toBe(31);
+    expect(PASEO_DECLARED_VERBS).toHaveLength(13);
     expect(INBOUND_VERBS).toHaveLength(18);
   });
 
@@ -301,7 +301,7 @@ describe("inboundContractReport: the contract the provider asserts at boot (PC-1
     const routed = [...source.matchAll(/\bcase "([a-zA-Z_.]+)":/g)]
       .map((match) => match[1] ?? "")
       .sort();
-    expect(routed).toHaveLength(30);
+    expect(routed).toHaveLength(31);
     expect(routed).toContain("session.can_stop_runtime");
     expect(routed).toEqual([...PASEO_DECLARED_VERBS, ...INBOUND_VERBS].sort());
     expect(INBOUND_HANDLED_COUNT).toBe(routed.length);

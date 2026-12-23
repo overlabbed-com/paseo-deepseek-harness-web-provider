@@ -28,6 +28,7 @@ import {
   modesFromPresets,
   parseModelId,
   planSetting,
+  presetLabelFromHost,
   presetsFromHost,
   type CatalogValue,
   type PresetEntry,
@@ -461,7 +462,16 @@ export class Session {
   }
 
   private presets: PresetEntry[] = [];
+  /** True once agentPresets/list succeeded for this open (the filtered roster is known). */
+  private presetsAvailable = false;
   private currentPreset: string | undefined;
+  /** agentPresets/label results cached per session for recorded presets absent from the filtered roster. */
+  private readonly presetLabelCache = new Map<string, PresetEntry>();
+  private readonly presetLabelInFlight = new Set<string>();
+  /** Set only when an existing ordinary Session was adopted via a successful session/state. */
+  private adoptedState: unknown;
+  private adoptedExisting = false;
+  private resumeQueueCalled = false;
   /** The host's attachment limits, reported on the follow snapshot (0.2.2+). */
   private imageLimits:
     | {
@@ -624,6 +634,13 @@ export class Session {
   ): Promise<void> {
     const adopted =
       persistence === undefined ? undefined : persistenceSchema.parse(persistence).data.sessionId;
+    // Refresh the per-session label cache on every open; labels are re-read
+    // for a recorded preset missing from the filtered roster.
+    this.presetLabelCache.clear();
+    this.presetLabelInFlight.clear();
+    this.adoptedState = undefined;
+    this.adoptedExisting = false;
+    this.resumeQueueCalled = false;
     let nativeId: string | undefined;
     let preset: unknown;
     // D-11: true when this open mints a session (create path), so Paseo's title
@@ -643,6 +660,8 @@ export class Session {
       });
       if (state.ok) {
         nativeId = adopted;
+        this.adoptedState = state.value;
+        this.adoptedExisting = true;
       } else if (RESUME_NOT_FOUND_CODES.has(state.error.code)) {
         console.warn(
           `[dsh-web] session ${adopted} is unknown to the host (${state.error.code}); opening a fresh session`,
@@ -803,6 +822,7 @@ export class Session {
     // log's registered events did not card (unowned rows) appear here.
     void this.seedJobs();
     this.options.emit({ type: "session.ready", requestId, sessionId: this.options.id });
+    await this.maybeResumeQueue();
   }
 
   async prompt(prompt: ProviderPrompt): Promise<void> {
@@ -1826,6 +1846,7 @@ export class Session {
         if (this.currentPreset === val) return;
         this.currentPreset = val;
         if (this.opened) this.emitConfig();
+        void this.resolveRecordedPresetLabel();
         return;
       }
       case "actionCards":
@@ -2903,12 +2924,17 @@ export class Session {
     const label = typeof data.label === "string" ? data.label : undefined;
     if (jobId === undefined || label === undefined) return;
     if (this.jobCards.has(jobId)) return;
+    const description =
+      typeof data.description === "string" && data.description.trim() !== ""
+        ? data.description
+        : undefined;
     const record = toolCallItem({
       id: `job-${jobId}`,
       callId: `job-${jobId}`,
       tool: "background_job",
       input: {
         label,
+        ...(description === undefined ? {} : { description }),
         ...(typeof data.kind === "string" ? { kind: data.kind } : {}),
         ...(typeof data.startedAt === "number" ? { startedAt: data.startedAt } : {}),
       },
@@ -3068,7 +3094,13 @@ export class Session {
         if (this.jobCards.has(row.id)) continue;
         if (row.status !== "running" && row.status !== "stopping") continue;
         this.projectJobRegistered(
-          { jobId: row.id, kind: row.kind, label: row.label, startedAt: row.startedAt },
+          {
+            jobId: row.id,
+            kind: row.kind,
+            label: row.label,
+            ...(row.description === undefined ? {} : { description: row.description }),
+            startedAt: row.startedAt,
+          },
           false,
         );
       }
@@ -3627,8 +3659,96 @@ export class Session {
   private async loadPresets(): Promise<void> {
     const result = await this.options.wire.call("agentPresets/list", {});
     this.noteCapability("agentPresets/list", result);
-    if (!result.ok) return;
-    this.presets = presetsFromHost(result.value);
+    this.presetsAvailable = result.ok;
+    if (result.ok) this.presets = presetsFromHost(result.value);
+    await this.resolveRecordedPresetLabel();
+  }
+
+  /**
+   * DSH 0.4.0-alpha.1: when a Session records a preset id absent from the
+   * filtered `agentPresets/list` roster (for example a preset hidden from the
+   * picker), ask `agentPresets/label` for its display metadata instead of
+   * silently showing the default preset. Cached per session and refreshed when
+   * the recorded preset changes or the session opens. Older hosts without the
+   * endpoint fall back to the recorded id.
+   */
+  private async resolveRecordedPresetLabel(): Promise<void> {
+    const id = this.currentPreset;
+    if (!this.presetsAvailable) return;
+    if (id === undefined || id === "" || id === PLAN_MODE_ID) return;
+    if (this.presets.some((preset) => preset.id === id)) return;
+    if (this.presetLabelCache.has(id) || this.presetLabelInFlight.has(id)) return;
+    if (this.nativeId === "") return;
+    this.presetLabelInFlight.add(id);
+    let entry: PresetEntry;
+    try {
+      const result = await this.options.wire.call("agentPresets/label", { agentId: this.nativeId });
+      this.noteCapability("agentPresets/label", result);
+      if (result.ok) {
+        entry = presetLabelFromHost(id, result.value) ?? { id, label: id, isDefault: false };
+      } else {
+        if (result.error.code !== "gateway/method-unavailable") {
+          console.log(
+            `[dsh-web] agentPresets/label for ${id} refused: ${result.error.message} (${result.error.code})`,
+          );
+        }
+        entry = { id, label: id, isDefault: false };
+      }
+    } catch (error) {
+      console.log(`[dsh-web] agentPresets/label for ${id} failed: ${asErrorMessage(error)}`);
+      entry = { id, label: id, isDefault: false };
+    } finally {
+      this.presetLabelInFlight.delete(id);
+    }
+    this.presetLabelCache.set(id, entry);
+    if (this.currentPreset === id && this.opened) this.emitConfig();
+  }
+
+  /** The mode entry for a recorded preset missing from the filtered roster. */
+  private recordedPresetFallback(): PresetEntry | undefined {
+    if (!this.presetsAvailable) return undefined;
+    const id = this.currentPreset;
+    if (id === undefined || id === "" || id === PLAN_MODE_ID) return undefined;
+    if (this.presets.some((preset) => preset.id === id)) return undefined;
+    return this.presetLabelCache.get(id) ?? { id, label: id, isDefault: false };
+  }
+
+  /**
+   * DSH 0.4.0-alpha.1 recovery: an idle adopted ordinary Session whose state
+   * still carries queued or pending input is woken once so the host consumes
+   * it in order. The 0.4 readState reports `active: true` for any agent loaded
+   * in memory (that is where a non-empty queue lives), so only `running: true`
+   * means an active turn. Running-turn, empty, fresh and subagent Sessions are
+   * skipped; an older host without the endpoint records method-unavailable and
+   * continues.
+   */
+  private async maybeResumeQueue(): Promise<void> {
+    if (!this.adoptedExisting || this.resumeQueueCalled) return;
+    if (this.options.subagent !== undefined) return;
+    if (this.nativeId === "") return;
+    const value = this.adoptedState as
+      | { running?: unknown; active?: unknown; queue?: unknown; pendingInput?: unknown }
+      | null
+      | undefined;
+    if (typeof value !== "object" || value === null) return;
+    if (value.running === true) return;
+    const queued = Array.isArray(value.queue) && value.queue.length > 0;
+    const pending = Array.isArray(value.pendingInput) && value.pendingInput.length > 0;
+    if (!queued && !pending) return;
+    this.resumeQueueCalled = true;
+    try {
+      const result = await this.options.wire.call("session/resumeQueue", {
+        request: { sessionId: this.nativeId },
+      });
+      this.noteCapability("session/resumeQueue", result);
+      if (!result.ok && result.error.code !== "gateway/method-unavailable") {
+        console.log(
+          `[dsh-web] session/resumeQueue for ${this.nativeId} refused: ${result.error.message} (${result.error.code})`,
+        );
+      }
+    } catch (error) {
+      console.log(`[dsh-web] session/resumeQueue for ${this.nativeId} failed: ${asErrorMessage(error)}`);
+    }
   }
 
   /**
@@ -3793,11 +3913,16 @@ export class Session {
     });
     this.currentPreset =
       composed.ok && typeof composed.value === "string" ? composed.value : id;
+    await this.resolveRecordedPresetLabel();
   }
 
   private emitConfig(): void {
     const catalog = this.options.catalog()?.catalog;
-    const { modes, mode } = modesFromPresets(this.presets, this.currentPreset);
+    const { modes, mode } = modesFromPresets(
+      this.presets,
+      this.currentPreset,
+      this.recordedPresetFallback(),
+    );
     this.options.emit({
       type: "session.config",
       sessionId: this.options.id,

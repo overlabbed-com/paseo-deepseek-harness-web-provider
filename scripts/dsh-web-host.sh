@@ -35,7 +35,33 @@ if [ -z "${HOME:-}" ]; then
   export HOME
 fi
 
-APP="${DSH_APP_BUNDLE:-/Applications/DeepSeek Harness.app}"
+# Runtime selection, used by both --version and boot:
+#   1. explicit DSH_APP_BUNDLE override
+#   2. valid provider-managed runtime named by
+#      <PASEO_HOME>/plugin-data/dsh-web-provider/runtimes/current
+#   3. installed /Applications/DeepSeek Harness.app
+#   4. dsh on PATH (handled below when no app bundle has app.asar)
+# An absent/invalid managed pointer falls through with a warning.
+PASEO_HOME="${PASEO_HOME:-$HOME/.paseo}"
+export PASEO_HOME
+RUNTIMES_DIR="$PASEO_HOME/plugin-data/dsh-web-provider/runtimes"
+if [ -n "${DSH_APP_BUNDLE:-}" ]; then
+  APP="$DSH_APP_BUNDLE"
+elif [ -f "$RUNTIMES_DIR/current" ]; then
+  managed_version="$(tr -d ' \t\r\n' < "$RUNTIMES_DIR/current" 2>/dev/null || true)"
+  managed_bundle="$RUNTIMES_DIR/$managed_version/DeepSeek Harness.app"
+  if [ -n "$managed_version" ] \
+    && printf '%s' "$managed_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' \
+    && [ -f "$managed_bundle/Contents/Info.plist" ] \
+    && [ -f "$managed_bundle/Contents/Resources/app.asar" ]; then
+    APP="$managed_bundle"
+  else
+    echo "dsh-web-host: ignoring invalid managed runtime pointer in $RUNTIMES_DIR/current; falling back to the Desktop app" >&2
+    APP="/Applications/DeepSeek Harness.app"
+  fi
+else
+  APP="/Applications/DeepSeek Harness.app"
+fi
 ASAR="$APP/Contents/Resources/app.asar"
 
 # Answer a version query before touching anything else: it is the probe Paseo

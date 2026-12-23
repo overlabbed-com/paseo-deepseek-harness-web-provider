@@ -6,6 +6,7 @@ import {
   CONSUMED_FRAMES,
   EMITTED_FRAMES,
   FRAMES,
+  WORKSPACE_BASELINE_FRAME,
   actionCardFrameIssue,
   frameIssues,
   type FrameContract,
@@ -272,5 +273,38 @@ describe("the frames contract: what the provider pushes and what it consumes", (
   it("tolerates a frame that grew a field, since only the declared ones are read", () => {
     const grown = { ...CARD, newFieldFromALaterHost: { nested: true } };
     expect(frameIssues(ACTION_CARD_ITEM_DATA, grown)).toEqual([]);
+  });
+});
+
+
+describe("DSH 0.4.0-alpha.1 workspace/follow frame contracts", () => {
+  it("accepts a baseline carrying environments alongside archivedSessionIds", () => {
+    const baseline = {
+      type: "baseline",
+      value: {
+        items: [],
+        environments: [
+          {
+            environmentId: "env-default",
+            resources: [{ kind: "dir", path: "/tmp" }],
+            createdAt: "2026-12-23T00:00:00.000Z",
+            updatedAt: "2026-12-23T00:00:00.000Z",
+          },
+        ],
+        archivedSessionIds: ["session-archived"],
+        pinnedSessionIds: [],
+      },
+    };
+    expect(frameIssues(WORKSPACE_BASELINE_FRAME, baseline)).toEqual([]);
+    const parsed = WORKSPACE_BASELINE_FRAME.parse(baseline) as {
+      value: { archivedSessionIds: string[] };
+    };
+    expect(parsed.value.archivedSessionIds).toEqual(["session-archived"]);
+  });
+
+  it("keeps archivedSessionIds load-bearing on the baseline", () => {
+    const missing = { type: "baseline", value: { environments: [] } };
+    const issues = frameIssues(WORKSPACE_BASELINE_FRAME, missing);
+    expect(issues.join("; ")).toContain("archivedSessionIds");
   });
 });
