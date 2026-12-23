@@ -125,8 +125,12 @@ function makeManagedBundle(root: string, version: string): string {
   return bundle;
 }
 
+const hasDefaults =
+  spawnSync("sh", ["-c", "command -v defaults"], { encoding: "utf8" }).status === 0;
+
 describe("dsh-web-host.sh managed runtime precedence", () => {
   it("prefers a valid managed current pointer over an explicit unset bundle and the Desktop app", () => {
+    if (!hasDefaults) return; // `defaults` is macOS-only; plist --version is proven there
     const dir = tempDir();
     makeManagedBundle(join(dir, ".paseo"), "9.9.9");
     writeFileSync(
@@ -144,6 +148,7 @@ describe("dsh-web-host.sh managed runtime precedence", () => {
   });
 
   it("lets an explicit DSH_APP_BUNDLE override win over the managed pointer", () => {
+    if (!hasDefaults) return; // `defaults` is macOS-only; plist --version is proven there
     const dir = tempDir();
     makeManagedBundle(join(dir, ".paseo"), "9.9.9");
     writeFileSync(
