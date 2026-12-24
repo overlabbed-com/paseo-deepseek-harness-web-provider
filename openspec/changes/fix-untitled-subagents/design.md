@@ -133,9 +133,9 @@ Observable checks for the implementation:
 - **Paseo placeholder coupling**: rejecting `new agent` mirrors Paseo 0.22.3's `resolveRowLabel`. If Paseo changes that placeholder rule, the provider still emits a usable non-empty label; only this extra readiness guard would become unnecessary.
 - **No upstream changes**: Paseo's Loading fallback and DSH's title policy are left as-is. The provider remains the place that translates DSH identity into Paseo's provider-subagent fields.
 
-### Adjacent observation (not part of this title fix)
+### Adjacent lifecycle-status defect (implemented in companion change)
 
-During the live probe, Paseo `listProviderSubagents` reported all 20 noca descriptors with `status: "running"` while DSH child caches showed most completed turns (`lastTurnCompleted: true`). The provider's replay path ignores historical `turn/start` and only settles a live `currentTurn`, while Paseo's plugin provider updates a provider subagent's status from child `session.turn` events. Re-adopted completed children can therefore stay `running` in Paseo even after this title fix. This is a separate lifecycle-status defect and needs its own spec and tests; it does not change the title mapping above.
+During the live probe, Paseo `listProviderSubagents` reported all 20 noca descriptors with `status: "running"` while DSH child caches showed most completed turns (`lastTurnCompleted: true`). The provider's replay path ignored historical `turn/start` and only settled a live `currentTurn`, while Paseo's plugin provider updates a provider subagent's status from child `session.turn` events. This is implemented and verified in the companion change `fix-stale-subagent-status`; it does not change the title mapping above.
 
 ## Adversarial review record
 
@@ -154,3 +154,10 @@ Post-revision verification: the revised spec was sent back to the same adversary
 ### Second pass — 2026-12-24 UTC (2026-12-23 Pacific)
 
 The same adversary re-read the revised change. Verdict: **ready for implementation**. All five first-pass findings were confirmed resolved, including title precedence, raw label/name wiring, child-name semantics, rollout/count checks, and fixture/control coverage. One fixture wording suggestion remained: the fallback fixture must use an opaque non-empty string child identifier (for example a UUID-shaped string or a digits-only string literal), not a numeric value, because DSH and Paseo session IDs are strings. That correction is applied in task 1.4 and the design's DoD checks. The adversary also confirmed the adjacent status observation is accurate and correctly kept outside this title change's spec requirements, tasks and DoD.
+
+## Implementation verification
+
+- `npm run typecheck`: passed.
+- `npm test`: 528 passed, 35 skipped across 39 passing test files (13 skipped).
+- Isolated live Paseo daemon on `127.0.0.1:6791` loaded the worktree provider (`provider code: 9e522b6-dirty`). Importing the real noca DSH session produced 40 provider-subagent descriptors: zero null `title`, zero null `description`, 38 `completed`, 2 `canceled`. The paired lifecycle change is `fix-stale-subagent-status`.
+- The main daemon plugin checkout is not reloaded yet because doing so would terminate the DSH host serving this session; deployment is recorded as task 3.6.

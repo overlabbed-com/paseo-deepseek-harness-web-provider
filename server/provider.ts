@@ -906,7 +906,8 @@ function createConnection(
               dshMode:
                 entry.mode === "one-shot" || entry.mode === "continuable" ? entry.mode : "unknown",
               toolCallId,
-              ...(label === undefined ? {} : { label }),
+              ...(entry.label === undefined ? {} : { catalogLabel: entry.label }),
+              ...(entry.name === undefined ? {} : { name: entry.name }),
             },
             adoptSubagent: (grandchild) => adoptSubagent(child, grandchild),
             subagentSettled: (timing) => parent.completeSubagent(entry.childId, timing),

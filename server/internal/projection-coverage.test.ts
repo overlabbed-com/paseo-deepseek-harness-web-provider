@@ -51,6 +51,7 @@ const EVENT_LIVE: Record<string, { via: string; anchor: string }> = {
 const SNAPSHOT_ONLY_EXCEPTIONS: Record<string, string> = {
   imageLimits: "attachment limits change at session creation only; the snapshot baseline is authoritative",
   sessionListMetadata: "the blank flag flips once at the first turn; a stale value self-corrects at the next reconnect",
+  turnBoundary: "only read on the follow snapshot to classify an open turn and pick a turn id; live child lifecycle comes from subagentTiming projection frames and turn/end events",
 };
 
 function extractSnapshotKeys(source: string): string[] {
