@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-24
+goal: Every adopted DSH subagent child opens in Paseo with a non-empty task
+  description and optional role title, including after reopen and for nested
+  children.
