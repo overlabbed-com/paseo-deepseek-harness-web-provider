@@ -311,6 +311,217 @@ describe("DSH 0.4.0-alpha.1: recorded preset label fallback", () => {
   });
 });
 
+describe("DSH provider child lifecycle snapshots and reconnects", () => {
+  const childIdentity = { mode: "continuable", label: "Task", seq: 1 };
+
+  async function openChild(
+    wire: ScriptedWire,
+    session: Session,
+    projections: Record<string, unknown>,
+    records: unknown[] = [],
+  ): Promise<void> {
+    const opening = session.open("open-child", undefined, "skip");
+    await waitFor(
+      () => wire.streams.some((entry) => entry.endpoint === "session/follow"),
+      "child follow stream",
+    );
+    wire.stream("session/follow", 0).sink.item({
+      type: "snapshot",
+      header: { id: "session-child" },
+      cursor: 0,
+      hasMore: false,
+      records,
+      projections: {
+        values: {
+          title: null,
+          subagent: childIdentity,
+          ...projections,
+        },
+      },
+    });
+    await opening;
+  }
+
+  async function childSession(
+    projections: Record<string, unknown> = {},
+    records: unknown[] = [],
+    usageSink?: (sessionId: string, row: unknown) => void,
+  ) {
+    const wire = new ScriptedWire();
+    const events: Emitted[] = [];
+    const session = new Session({
+      id: "session-child",
+      config: { cwd: "/tmp", env: {}, settings: {}, mcpServers: {}, persist: true },
+      wire: wire as unknown as DshWire,
+      capabilities: [],
+      catalog: () => null,
+      emit: (event) => {
+        events.push(event as unknown as Emitted);
+      },
+      onClosed: () => undefined,
+      answerWaterfall: async () => ({ ok: true, value: null }),
+      ...(usageSink === undefined ? {} : { usageSink }),
+      subagent: {
+        dshSessionId: "session-child",
+        parentSessionId: "parent",
+        dshParentSessionId: "session-parent",
+      },
+    });
+    await openChild(wire, session, projections, records);
+    return { wire, session, events };
+  }
+
+  function terminalChildTurns(events: Emitted[]): Emitted[] {
+    return events.filter(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-child" &&
+        event.state !== "started",
+    );
+  }
+
+  it("uses the reconnect snapshot as authoritative over a stale tracked turn", async () => {
+    const usageRows: Array<{ sessionId: string; row: Record<string, unknown> }> = [];
+    const { wire, events } = await childSession(
+      {
+        tokenUsage: {
+          uncachedInputTokens: 10,
+          outputTokens: 5,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+        },
+      },
+      [],
+      (sessionId, row) => {
+        usageRows.push({ sessionId, row: row as Record<string, unknown> });
+      },
+    );
+    const follow = wire.stream("session/follow", 0).sink;
+    follow.item({
+      type: "event",
+      event: { type: "turn/start", seq: 1, time: 100, data: { turn: 1 } },
+    });
+    expect(events.filter((event) => event.type === "session.turn")).toHaveLength(1);
+    // While disconnected turn 1 failed and turn 2 completed. Replay must not
+    // emit the older turn's failure after the snapshot announces completion.
+    follow.item({
+      type: "snapshot",
+      header: { id: "session-child" },
+      cursor: 4,
+      hasMore: false,
+      records: [
+        { type: "event", event: { type: "turn/end", seq: 2, time: 110, data: { turn: 1, reason: { kind: "error", error: { message: "old" } } } } },
+        { type: "event", event: { type: "turn/start", seq: 3, time: 120, data: { turn: 2 } } },
+        { type: "event", event: { type: "turn/end", seq: 4, time: 130, data: { turn: 2, reason: { kind: "completed" } } } },
+      ],
+      projections: {
+        values: {
+          title: null,
+          subagent: childIdentity,
+          subagentTiming: { settledMs: 200, lastTurnCompleted: true, lastTurnEndedAt: 130 },
+          turnBoundary: { openTurnStartSeq: null, lastTurn: 2 },
+          tokenUsage: {
+            uncachedInputTokens: 25,
+            outputTokens: 11,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+          },
+        },
+      },
+    });
+    const terminal = terminalChildTurns(events);
+    expect(terminal.at(-1)?.state).toBe("completed");
+    // The old open turn id was closed exactly once before the final completion.
+    const terminalIds = terminal.map((event) => event.turnId);
+    expect(terminalIds).toHaveLength(2);
+    expect(terminalIds[0]).toBe(events.find((event) => event.type === "session.turn")?.turnId);
+    expect(new Set(terminalIds).size).toBe(2);
+    expect(usageRows).toHaveLength(1);
+    expect(usageRows[0]?.sessionId).toBe("session-child");
+    expect(usageRows[0]?.row).toMatchObject({
+      inputTokens: 15,
+      outputTokens: 6,
+    });
+  });
+
+  it("waits for the live turn end when timing reports failure before the event", async () => {
+    const { wire, events } = await childSession(
+      {
+        subagentTiming: {
+          settledMs: 100,
+          active: { since: 90, through: 100 },
+        },
+        turnBoundary: { openTurnStartSeq: 1, lastTurn: 2 },
+      },
+      [
+        { type: "event", event: { type: "turn/end", seq: 1, time: 80, data: { turn: 1, reason: { kind: "completed" } } } },
+      ],
+    );
+    const projection = wire.stream("session/observeProjections", 0).sink;
+    const follow = wire.stream("session/follow", 0).sink;
+    projection.item({
+      type: "projection",
+      seq: 1,
+      changes: [{ key: "subagentTiming", val: { settledMs: 150, lastTurnCompleted: false } }],
+    });
+    expect(terminalChildTurns(events)).toHaveLength(0);
+    follow.item({
+      type: "event",
+      event: { type: "turn/end", seq: 2, time: 150, data: { turn: 2, reason: { kind: "aborted", reason: { kind: "parent" } } } },
+    });
+    expect(terminalChildTurns(events).map((event) => event.state)).toEqual(["canceled"]);
+    projection.item({
+      type: "projection",
+      seq: 2,
+      changes: [{ key: "subagentTiming", val: { settledMs: 150, lastTurnCompleted: false } }],
+    });
+    expect(terminalChildTurns(events).map((event) => event.state)).toEqual(["canceled"]);
+  });
+
+  it("pairs a synthetic active-turn start with its terminal event using one turn id", async () => {
+    const { wire, events } = await childSession({
+      subagentTiming: { settledMs: 50, lastTurnCompleted: true, lastTurnEndedAt: 50 },
+      turnBoundary: { openTurnStartSeq: null, lastTurn: 1 },
+    });
+    expect(terminalChildTurns(events).map((event) => event.state)).toEqual(["completed"]);
+    wire.stream("session/follow", 0).sink.item({
+      type: "snapshot",
+      header: { id: "session-child" },
+      cursor: 2,
+      hasMore: false,
+      records: [],
+      projections: {
+        values: {
+          title: null,
+          subagent: childIdentity,
+          subagentTiming: {
+            settledMs: 50,
+            active: { since: 100, through: 100 },
+          },
+          turnBoundary: { openTurnStartSeq: 1, lastTurn: 2 },
+        },
+      },
+    });
+    const started = events.filter(
+      (event) => event.type === "session.turn" && event.state === "started",
+    );
+    expect(started).toHaveLength(1);
+    wire.stream("session/observeProjections", 0).sink.item({
+      type: "projection",
+      seq: 2,
+      changes: [
+        {
+          key: "subagentTiming",
+          val: { settledMs: 150, lastTurnCompleted: true, lastTurnEndedAt: 150 },
+        },
+      ],
+    });
+    const terminal = terminalChildTurns(events);
+    expect(terminal.at(-1)?.state).toBe("completed");
+    expect(terminal.at(-1)?.turnId).toBe(started[0]?.turnId);
+  });
+});
+
 describe("DSH 0.4.0-alpha.1: session/resumeQueue on adopted idle Sessions", () => {
   const persisted: ProviderPersistence = { version: 1, data: { sessionId: "existing-session" } };
 

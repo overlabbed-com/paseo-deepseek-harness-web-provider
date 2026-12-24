@@ -1688,6 +1688,18 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     expect(childOpened.parentSessionId).toBe("s");
     expect(childOpened.toolCallId).toBe("subagent-session-fake-child-1");
     expect(childOpened.restoration).toBe("parent");
+    // Regression control for the untitled/Loading bug: DSH's durable task
+    // label names the row and its child name is the supporting subtitle.
+    expect(childOpened.description).toBe("Researcher");
+    expect(childOpened.title).toBe("researcher");
+    const childOpenIndex = events.findIndex(
+      (event) => event.type === "session.opened" && event.sessionId === "session-fake-child-1",
+    );
+    const childReadyIndex = events.findIndex(
+      (event) => event.type === "session.ready" && event.sessionId === "session-fake-child-1",
+    );
+    expect(childOpenIndex).toBeGreaterThanOrEqual(0);
+    expect(childReadyIndex).toBeGreaterThan(childOpenIndex);
     // The child's own timeline flows into its subsession.
     const childItem = await wait(
       (event) =>
@@ -1699,6 +1711,16 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
       throw new Error("child item missing");
     }
     expect(childItem.item.text).toBe("child report");
+    // Status regression control: the child is opened after its turn already
+    // started, so no live turn/start exists to pair with its turn/end. Its
+    // terminal status must still reach Paseo instead of staying "running".
+    const childTurnDone = await wait(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-fake-child-1" &&
+        event.state === "completed",
+    );
+    expect(childTurnDone.turnId).toContain("1");
     // The child's subagentTiming projection settles the parent card.
     const settled = await wait(
       (event) =>
@@ -1736,10 +1758,16 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
       childSessionId: "session-fake-child-1",
       mode: "continuable",
     });
+    const childRenames = (await recordedRequests(cwd)).filter(
+      (entry: any) =>
+        entry.method === "session/rename" &&
+        (entry.request as { sessionId?: string } | undefined)?.sessionId === "session-fake-child-1",
+    );
+    expect(childRenames).toHaveLength(0);
   });
 
   it("re-adopts catalog children from the snapshot projections on reopen",  async () => {
-    const { request, open, prompt, wait, cwd } = await harness();
+    const { request, open, prompt, wait, cwd, events } = await harness();
     await open();
     await prompt("spawn-subagent");
     await wait(
@@ -1768,6 +1796,25 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
     );
     if (childOpened.type !== "session.opened") throw new Error("child reopened missing");
     expect(childOpened.toolCallId).toBe("subagent-session-fake-child-1");
+    expect(childOpened.description).toBe("Researcher");
+    expect(childOpened.title).toBe("researcher");
+    // The reopened snapshot already carries the settled timing; the child must
+    // announce completion so Paseo does not keep a finished child "running".
+    const reopenedIndex = events.findIndex(
+      (event) =>
+        event.type === "session.opened" &&
+        event.sessionId === "session-fake-child-1" &&
+        event.parentSessionId === "s2",
+    );
+    const reopenedDone = events
+      .slice(reopenedIndex + 1)
+      .find(
+        (event) =>
+          event.type === "session.turn" &&
+          event.sessionId === "session-fake-child-1" &&
+          event.state === "completed",
+      );
+    expect(reopenedDone).toBeDefined();
     // The card re-emits under its stable id (Paseo upserts by id), linked to
     // the reopened parent.
     const card = await wait(
@@ -1780,6 +1827,166 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
       throw new Error("reopened card missing");
     }
     expect(card.item.detail).toMatchObject({ type: "sub_agent", childSessionId: "session-fake-child-1" });
+  });
+
+  it("keeps the catalog task label over a conflicting auto-generated child title", async () => {
+    const { open, prompt, wait } = await harness();
+    await open();
+    await prompt("spawn-subagent-titled");
+    const childOpened = await wait(
+      (event) =>
+        event.type === "session.opened" && event.sessionId === "session-fake-child-titled",
+    );
+    if (childOpened.type !== "session.opened") throw new Error("titled child opened missing");
+    expect(childOpened.description).toBe("Researcher");
+    expect(childOpened.title).toBe("researcher");
+  });
+
+  it("uses the child descriptor label when the catalog label is missing", async () => {
+    const { open, prompt, wait } = await harness();
+    await open();
+    await prompt("spawn-subagent-missing-label");
+    const childOpened = await wait(
+      (event) =>
+        event.type === "session.opened" &&
+        event.sessionId === "session-fake-child-missing-label",
+    );
+    if (childOpened.type !== "session.opened") throw new Error("missing-label child opened missing");
+    expect(childOpened.description).toBe("Fieldwork");
+    expect(childOpened.title).toBe("researcher");
+  });
+
+  it("falls back to the child name and then the opaque child identifier", async () => {
+    for (const [promptText, childId, expectedDescription] of [
+      ["spawn-subagent-name-only", "session-fake-child-name-only", "solo"],
+      [
+        "spawn-subagent-unlabeled",
+        "11111111-1111-4111-8111-111111111111",
+        "11111111-1111-4111-8111-111111111111",
+      ],
+    ] as const) {
+      const { open, prompt, wait } = await harness();
+      await open();
+      await prompt(promptText);
+      const childOpened = await wait(
+        (event) => event.type === "session.opened" && event.sessionId === childId,
+      );
+      if (childOpened.type !== "session.opened") throw new Error("fallback child opened missing");
+      expect(childOpened.description).toBe(expectedDescription);
+      expect(childOpened.title).toBeUndefined();
+    }
+  });
+
+  it("settles a child opened mid-turn once its turn completes", async () => {
+    const { open, prompt, wait, events } = await harness();
+    await open();
+    await prompt("spawn-subagent-active");
+    const childOpened = await wait(
+      (event) =>
+        event.type === "session.opened" && event.sessionId === "session-fake-child-active",
+    );
+    if (childOpened.type !== "session.opened") throw new Error("active child opened missing");
+    expect(childOpened.description).toBe("Still running");
+    expect(childOpened.title).toBe("worker");
+    const terminalBeforeFinish = (events_: TestEvent[]) =>
+      events_.filter(
+        (event) =>
+          event.type === "session.turn" &&
+          event.sessionId === "session-fake-child-active" &&
+          event.state !== "started",
+      );
+    expect(terminalBeforeFinish(events)).toHaveLength(0);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "timeline.item" &&
+          event.item.type === "tool_call" &&
+          event.item.id === "subagent-session-fake-child-active" &&
+          event.item.status === "completed",
+      ),
+    ).toBe(false);
+    await prompt("finish-subagent-active");
+    const childMessage = await wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.sessionId === "session-fake-child-active" &&
+        event.item.type === "assistant_message",
+    );
+    const cardDone = await wait(
+      (event) =>
+        event.type === "timeline.item" &&
+        event.item.type === "tool_call" &&
+        event.item.id === "subagent-session-fake-child-active" &&
+        event.item.status === "completed",
+    );
+    // Active timing must not settle the parent card from the snapshot before
+    // the child has actually finished its turn.
+    expect(events.indexOf(cardDone)).toBeGreaterThan(events.indexOf(childMessage));
+    await wait(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-fake-child-active" &&
+        event.state === "completed",
+    );
+    expect(terminalBeforeFinish(events)).toHaveLength(1);
+  });
+
+  it("surfaces a failed child turn instead of leaving it running", async () => {
+    const { open, prompt, wait } = await harness();
+    await open();
+    await prompt("spawn-subagent-failed");
+    await wait(
+      (event) =>
+        event.type === "session.opened" && event.sessionId === "session-fake-child-failed",
+    );
+    const failed = await wait(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-fake-child-failed" &&
+        event.state === "failed",
+    );
+    expect(failed.turnId).toContain("1");
+  });
+
+  it("maps an aborted child turn to canceled", async () => {
+    const { open, prompt, wait } = await harness();
+    await open();
+    await prompt("spawn-subagent-aborted");
+    await wait(
+      (event) =>
+        event.type === "session.opened" && event.sessionId === "session-fake-child-aborted",
+    );
+    await wait(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-fake-child-aborted" &&
+        event.state === "canceled",
+    );
+  });
+
+  it("adopts a nested grandchild with its own display identity", async () => {
+    const { open, prompt, wait } = await harness();
+    await open();
+    await prompt("spawn-subagent-nested");
+    await wait(
+      (event) =>
+        event.type === "session.opened" && event.sessionId === "session-fake-child-1",
+    );
+    const grandchildOpened = await wait(
+      (event) =>
+        event.type === "session.opened" &&
+        event.sessionId === "session-fake-grandchild-1",
+    );
+    if (grandchildOpened.type !== "session.opened") throw new Error("grandchild opened missing");
+    expect(grandchildOpened.parentSessionId).toBe("session-fake-child-1");
+    expect(grandchildOpened.description).toBe("Grandchild field task");
+    expect(grandchildOpened.title).toBe("grandchild-role");
+    await wait(
+      (event) =>
+        event.type === "session.turn" &&
+        event.sessionId === "session-fake-grandchild-1" &&
+        event.state === "completed",
+    );
   });
 
   it("maps team/mode onto an Agent teams dropdown and wires picks to agentTeams/setEnabled (D-23a)", async () => {

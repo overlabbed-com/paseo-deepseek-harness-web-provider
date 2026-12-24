@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-24
+goal: Every adopted DSH subagent child reaches Paseo with its durable terminal
+  lifecycle status, including children opened mid-turn, completed, failed,
+  canceled, or re-adopted on reopen.

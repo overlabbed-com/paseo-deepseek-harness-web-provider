@@ -89,6 +89,17 @@ interface SessionEvent {
 interface SnapshotProjections {
   values?: {
     title?: string | null;
+    /** The child's own descriptor identity; wire view of the `subagent` projection. */
+    subagent?: { mode?: string; label?: string; seq?: number } | null;
+    /** The child's durable turn timing; absent on ordinary sessions. */
+    subagentTiming?: {
+      settledMs?: number;
+      active?: { since?: number; through?: number } | null;
+      lastTurnCompleted?: boolean;
+      lastTurnEndedAt?: number;
+    } | null;
+    /** DSH's durable turn boundary; tells a snapshot whether a turn is still open. */
+    turnBoundary?: { openTurnStartSeq?: number | null; lastTurn?: number } | null;
     agentPreset?: string | null;
     sessionListMetadata?: { blank?: boolean; lastPromptAt?: number | null };
     imageLimits?: {
@@ -194,12 +205,19 @@ interface SessionOptions {
     dshMode?: "one-shot" | "continuable" | "unknown";
     /** The parent timeline's tool_call item id (detail.type "sub_agent"). */
     toolCallId?: string;
-    label?: string;
+    /** Raw catalog task label; absent on historical entries. */
+    catalogLabel?: string;
+    /** Raw DSH child name; may be auto-generated (`agent-N`) or absent. */
+    name?: string;
   };
   /** One `subagent/catalog` child (parent log event or parent snapshot projection). */
   adoptSubagent?: (entry: SubagentEntry) => void;
   /** The child's `subagentTiming` projection cut (settled active-turn time). */
-  subagentSettled?: (timing: { settledMs?: unknown; lastTurnCompleted?: unknown }) => void;
+  subagentSettled?: (timing: {
+    settledMs?: unknown;
+    lastTurnCompleted?: unknown;
+    active?: unknown;
+  }) => void;
 }
 
 /** One direct DSH child session, in the shapes `subagent/catalog` and the parent's `subagentCatalog` projection carry. */
@@ -208,6 +226,52 @@ export interface SubagentEntry {
   mode?: string;
   label?: string;
   name?: string;
+}
+
+export interface SubagentDisplayIdentityInput {
+  catalogLabel?: unknown;
+  catalogName?: unknown;
+  snapshotTitle?: unknown;
+  descriptorLabel?: unknown;
+  childId: string;
+}
+
+export interface SubagentDisplayIdentity {
+  description: string;
+  title?: string;
+}
+
+/**
+ * Paseo rejects empty labels and its `new agent` placeholder as unnamed. Mirror
+ * that rule so an adopted child always clears the Subagents track loading state.
+ */
+function usableDisplayLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.toLowerCase() === "new agent") return undefined;
+  return trimmed;
+}
+
+/**
+ * Resolve a DSH child's Paseo display identity. Durable task labels outrank a
+ * snapshot title because DSH titles include auto-generated and fork-inherited
+ * values that do not identify the child's task.
+ */
+export function resolveSubagentDisplayIdentity(
+  input: SubagentDisplayIdentityInput,
+): SubagentDisplayIdentity {
+  const childId = usableDisplayLabel(input.childId) ?? input.childId;
+  const description =
+    usableDisplayLabel(input.catalogLabel) ??
+    usableDisplayLabel(input.descriptorLabel) ??
+    usableDisplayLabel(input.snapshotTitle) ??
+    usableDisplayLabel(input.catalogName) ??
+    childId;
+  const name = usableDisplayLabel(input.catalogName);
+  return {
+    description,
+    ...(name !== undefined && name !== description ? { title: name } : {}),
+  };
 }
 
 /** One host question call waiting for a human answer. */
@@ -421,6 +485,12 @@ export class Session {
    * the parent card renders — `active.through` moves on every child event and
    * must not re-render the card. */
   private lastSubagentTiming: string | undefined;
+  /** Last lifecycle state announced to Paseo for a mirrored subagent child. */
+  private subagentAnnouncedState: "running" | "completed" | "failed" | "canceled" = "running";
+  /** Turn id of the child `session.turn` started event Paseo still holds open. */
+  private subagentOpenTurnId: string | undefined;
+  /** Last terminal child turn state, used when timing carries only the boolean. */
+  private lastSubagentTurnEndState: "completed" | "failed" | "canceled" | undefined;
   /** One-shot log gate: the first projection frame's keys, then quiet. */
   private sawProjectionFrame = false;
   /** Downgraded (2026-11-25, diagnosis done): the per-session open and
@@ -738,6 +808,13 @@ export class Session {
       // own children — Paseo's daemon registers a subsession on its
       // `session.opened`, so a grandchild's opened must not outrun its parent's.
       const subagent = this.options.subagent;
+      const identity = resolveSubagentDisplayIdentity({
+        catalogLabel: subagent.catalogLabel,
+        catalogName: subagent.name,
+        snapshotTitle: snapshot.projections?.values?.title,
+        descriptorLabel: snapshot.projections?.values?.subagent?.label,
+        childId: subagent.dshSessionId,
+      });
       this.options.emit({
         type: "session.opened",
         sessionId: this.options.id,
@@ -746,10 +823,8 @@ export class Session {
         capabilities: this.options.capabilities,
         restoration: "parent",
         cwd: this.config.cwd,
-        ...(typeof snapshot.projections?.values?.title === "string" &&
-        snapshot.projections.values.title !== ""
-          ? { title: snapshot.projections.values.title }
-          : {}),
+        description: identity.description,
+        ...(identity.title === undefined ? {} : { title: identity.title }),
       });
       this.adoptSnapshot(snapshot);
       // The live projection channel opens after the snapshot baseline: a
@@ -1111,6 +1186,9 @@ export class Session {
     this.projections = null;
     this.sawProjectionFrame = false;
     this.lastSubagentTiming = undefined;
+    this.subagentAnnouncedState = "running";
+    this.subagentOpenTurnId = undefined;
+    this.lastSubagentTurnEndState = undefined;
     this.clearStreamRetries();
     this.streamFold.discardLive();
     this.pendingTurns.length = 0;
@@ -1860,18 +1938,7 @@ export class Session {
         this.adoptForgeBindings(val);
         return;
       case "subagentTiming": {
-        // PC-05/D-05: the child's timing cut settles the parent's card. The
-        // view's `active.through` moves on every child event; only the fields
-        // the card renders may re-render it.
-        if (typeof val !== "object" || val === null) return;
-        const timing = val as { settledMs?: unknown; lastTurnCompleted?: unknown };
-        const rendered = JSON.stringify({
-          settledMs: timing.settledMs ?? null,
-          lastTurnCompleted: timing.lastTurnCompleted ?? null,
-        });
-        if (rendered === this.lastSubagentTiming) return;
-        this.lastSubagentTiming = rendered;
-        this.options.subagentSettled?.(timing);
+        this.adoptSubagentTiming(val, true);
         return;
       }
       case "permissions": {
@@ -2208,6 +2275,42 @@ export class Session {
     this.adoptContextPressure(values?.contextPressure);
     // D-23a: the Team selection rides the snapshot on reopen.
     if (typeof values?.agentTeam?.enabled === "boolean") this.teamEnabled = values.agentTeam.enabled;
+    // PC-05/D-05: a reopened child's snapshot is authoritative for both its
+    // parent card and its own Paseo lifecycle status. DSH already folded the
+    // turn timing, so a completed child does not need a new turn event.
+    if (this.options.subagent !== undefined) {
+      const timing = values?.subagentTiming;
+      const boundary = values?.turnBoundary;
+      const timingActive = timing?.active !== undefined && timing.active !== null;
+      const boundaryOpen =
+        boundary?.openTurnStartSeq !== undefined && boundary.openTurnStartSeq !== null;
+      const activeTurn =
+        boundaryOpen && typeof boundary?.lastTurn === "number" ? boundary.lastTurn : undefined;
+      const timingSettled =
+        timing?.lastTurnCompleted === true || timing?.lastTurnCompleted === false;
+      if (timingActive || boundaryOpen) this.lastSubagentTurnEndState = undefined;
+      if (this.currentTurn !== null) {
+        const superseded =
+          timingSettled ||
+          (boundary !== undefined && boundary !== null && !boundaryOpen) ||
+          (activeTurn !== undefined && activeTurn !== this.currentTurn.dshTurn);
+        if (superseded) {
+          const staleTurn = this.currentTurn;
+          this.currentTurn = null;
+          const staleOutcome = this.recordedTurnEndOutcome(snapshot, staleTurn.dshTurn);
+          // Settle the superseded turn through the normal finish path so its
+          // usage row is not lost; the snapshot announcement follows and wins
+          // the final Paseo status.
+          this.finishTurn(staleTurn, staleOutcome?.state ?? "completed", staleOutcome?.error);
+        }
+      }
+    }
+    if (values?.subagentTiming !== undefined) {
+      this.adoptSubagentTiming(values.subagentTiming, false);
+    }
+    if (this.options.subagent !== undefined) {
+      this.announceSnapshotSubagentState(snapshot);
+    }
     // PC-05/D-05: recovery — children recorded in the parent's catalog
     // projection adopt exactly like live `subagent/catalog` events.
     for (const entry of values?.subagentCatalog ?? []) {
@@ -2883,10 +2986,11 @@ export class Session {
    */
   completeSubagent(
     childId: string,
-    timing: { settledMs?: unknown; lastTurnCompleted?: unknown },
+    timing: { settledMs?: unknown; lastTurnCompleted?: unknown; active?: unknown },
   ): void {
     const record = this.subagentItems.get(childId);
     if (record === undefined || record.status !== "running") return;
+    if (timing.active !== undefined && timing.active !== null) return;
     if (timing.lastTurnCompleted !== true) return;
     const settled =
       typeof timing.settledMs === "number"
@@ -3185,7 +3289,13 @@ export class Session {
     // leaves the queued prompt starting later under a random id Paseo never saw.
     if (replay) return;
     const dshTurn = typeof data.turn === "number" ? data.turn : 0;
-    const id = this.pendingTurns.shift() ?? `turn-${String(dshTurn)}-${randomUUID()}`;
+    let id = this.pendingTurns.shift() ?? `turn-${String(dshTurn)}-${randomUUID()}`;
+    if (this.options.subagent !== undefined) {
+      this.subagentAnnouncedState = "running";
+      this.lastSubagentTurnEndState = undefined;
+      if (this.subagentOpenTurnId !== undefined) id = this.subagentOpenTurnId;
+      this.subagentOpenTurnId = id;
+    }
     this.currentTurn = {
       id,
       dshTurn,
@@ -3202,7 +3312,13 @@ export class Session {
 
   private acceptTurnEnd(data: Record<string, unknown>, replay: boolean): void {
     const turn = this.currentTurn;
-    if (turn === null) return;
+    if (turn === null) {
+      if (replay || this.options.subagent === undefined) return;
+      const outcome = this.turnEndOutcome(data);
+      this.lastSubagentTurnEndState = outcome.state;
+      this.announceSubagentTurn(outcome.state, outcome.turnId, outcome.error);
+      return;
+    }
     if (replay) {
       // Reconnect reconciliation: the snapshot's history may contain the end of
       // the turn THIS connection is still tracking (it finished while the
@@ -3215,6 +3331,16 @@ export class Session {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
     }
+    const outcome = this.turnEndOutcome(data);
+    if (this.options.subagent !== undefined) this.lastSubagentTurnEndState = outcome.state;
+    this.finishTurn(turn, outcome.state, outcome.error);
+  }
+
+  private turnEndOutcome(data: Record<string, unknown>): {
+    state: "completed" | "failed" | "canceled";
+    error?: ProviderError;
+    turnId: string;
+  } {
     const reason = data.reason as
       | { kind?: unknown; error?: { message?: unknown; code?: unknown } }
       | undefined;
@@ -3232,7 +3358,127 @@ export class Session {
             ...(typeof reason?.error?.code === "string" ? { code: reason.error.code } : {}),
           }
         : undefined;
-    this.finishTurn(turn, state, error);
+    const turn = typeof data.turn === "number" ? `turn-${String(data.turn)}` : "turn-settled";
+    return { state, turnId: turn, ...(error === undefined ? {} : { error }) };
+  }
+
+  private adoptSubagentTiming(value: unknown, live: boolean): void {
+    if (typeof value !== "object" || value === null) return;
+    const timing = value as {
+      settledMs?: unknown;
+      active?: unknown;
+      lastTurnCompleted?: unknown;
+    };
+    const rendered = JSON.stringify({
+      settledMs: timing.settledMs ?? null,
+      lastTurnCompleted: timing.lastTurnCompleted ?? null,
+      active: timing.active !== undefined && timing.active !== null,
+    });
+    if (rendered !== this.lastSubagentTiming) {
+      this.lastSubagentTiming = rendered;
+      this.options.subagentSettled?.(timing);
+    }
+    if (live && this.options.subagent !== undefined) {
+      if (timing.active !== undefined && timing.active !== null) {
+        this.lastSubagentTurnEndState = undefined;
+        this.announceSubagentTurn("running", "turn-active");
+      } else if (timing.lastTurnCompleted === true) {
+        this.announceSubagentTurn("completed", "turn-settled");
+      } else if (
+        timing.lastTurnCompleted === false &&
+        this.lastSubagentTurnEndState !== undefined
+      ) {
+        this.announceSubagentTurn(this.lastSubagentTurnEndState, "turn-settled");
+      }
+    }
+  }
+
+  private recordedTurnEndOutcome(
+    snapshot: FollowSnapshot,
+    dshTurn?: number,
+  ): { state: "completed" | "failed" | "canceled"; turnId: string; error?: ProviderError } | undefined {
+    const records = snapshot.records;
+    if (!Array.isArray(records)) return undefined;
+    for (let index = records.length - 1; index >= 0; index -= 1) {
+      const record = records[index];
+      if (record?.type !== "event" || record.event?.type !== "turn/end") continue;
+      const data = record.event.data ?? {};
+      if (dshTurn !== undefined && data.turn !== dshTurn) continue;
+      return this.turnEndOutcome(data);
+    }
+    return undefined;
+  }
+
+  private announceSnapshotSubagentState(snapshot: FollowSnapshot): void {
+    const values = snapshot.projections?.values;
+    const timing = values?.subagentTiming;
+    const boundary = values?.turnBoundary;
+    const boundaryTurn =
+      typeof boundary?.lastTurn === "number" && boundary.lastTurn > 0
+        ? `turn-${String(boundary.lastTurn)}`
+        : undefined;
+    if (timing !== undefined && timing !== null) {
+      if (timing.active !== undefined && timing.active !== null) {
+        this.lastSubagentTurnEndState = undefined;
+        this.announceSubagentTurn("running", boundaryTurn ?? "turn-active");
+        return;
+      }
+      if (timing.lastTurnCompleted === true) {
+        const end = this.recordedTurnEndOutcome(snapshot);
+        this.announceSubagentTurn("completed", end?.turnId ?? "turn-settled");
+        return;
+      }
+      if (timing.lastTurnCompleted === false) {
+        const end = this.recordedTurnEndOutcome(snapshot);
+        this.announceSubagentTurn(end?.state ?? "failed", end?.turnId ?? "turn-settled");
+        return;
+      }
+    }
+    if (boundary === undefined || boundary === null) return;
+    const turnId = boundaryTurn ?? "turn-snapshot";
+    if (boundary.openTurnStartSeq !== undefined && boundary.openTurnStartSeq !== null) {
+      this.lastSubagentTurnEndState = undefined;
+      this.announceSubagentTurn("running", turnId);
+      return;
+    }
+    if (typeof boundary.lastTurn === "number" && boundary.lastTurn > 0) {
+      const end = this.recordedTurnEndOutcome(snapshot);
+      this.announceSubagentTurn(end?.state ?? "completed", end?.turnId ?? turnId);
+    }
+  }
+
+  private announceSubagentTurn(
+    state: "running" | "completed" | "failed" | "canceled",
+    turnId: string,
+    error?: ProviderError,
+  ): void {
+    if (this.options.subagent === undefined) return;
+    if (state === "running") {
+      if (this.subagentAnnouncedState === "running") return;
+      this.subagentAnnouncedState = "running";
+      this.subagentOpenTurnId = turnId;
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId,
+        state: "started",
+      });
+      return;
+    }
+    if (this.subagentAnnouncedState === state) {
+      this.subagentOpenTurnId = undefined;
+      return;
+    }
+    const emitTurnId = this.subagentOpenTurnId ?? turnId;
+    this.subagentAnnouncedState = state;
+    this.subagentOpenTurnId = undefined;
+    this.options.emit({
+      type: "session.turn",
+      sessionId: this.options.id,
+      turnId: emitTurnId,
+      state,
+      ...(error === undefined ? {} : { error }),
+    });
   }
 
   private finishTurn(
@@ -3264,13 +3510,22 @@ export class Session {
         endedAt: new Date().toISOString(),
       });
     }
-    this.options.emit({
-      type: "session.turn",
-      sessionId: this.options.id,
-      turnId: turn.id,
-      state,
-      ...(error === undefined ? {} : { error }),
-    });
+    const duplicateSubagentState =
+      this.options.subagent !== undefined && this.subagentAnnouncedState === state;
+    const emitTurnId = this.subagentOpenTurnId ?? turn.id;
+    if (this.options.subagent !== undefined) {
+      this.subagentAnnouncedState = state;
+      this.subagentOpenTurnId = undefined;
+    }
+    if (!duplicateSubagentState) {
+      this.options.emit({
+        type: "session.turn",
+        sessionId: this.options.id,
+        turnId: emitTurnId,
+        state,
+        ...(error === undefined ? {} : { error }),
+      });
+    }
   }
 
   /**

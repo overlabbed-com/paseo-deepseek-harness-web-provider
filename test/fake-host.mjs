@@ -50,6 +50,8 @@ const port = portFlag >= 0 ? Number(argv[portFlag + 1] ?? "0") : 0;
 
 /** sessionId → { follows:Set<stream>, planActive, turn } */
 const sessions = new Map();
+/** Active child sessions waiting for an explicit finish trigger in tests. */
+const activeSubagents = new Map();
 
 /**
  * D-03: the fake host's background-job registry (the dsh-jobs-local shapes:
@@ -275,6 +277,11 @@ function sessionOf(id) {
       id,
       origin: undefined,
       parentSession: undefined,
+      // Real DSH wire views: child descriptor identity, turn timing and turn
+      // boundary. Ordinary sessions leave these absent.
+      subagentIdentity: undefined,
+      subagentTiming: undefined,
+      turnBoundary: undefined,
     };
     sessions.set(id, session);
   }
@@ -370,6 +377,13 @@ function projections(session) {
       agentTeam: { enabled: session.teamEnabled === true, tasks: [] },
       // PC-05/D-05: direct children in catalog event order; absent when none.
       ...(session.catalog.length === 0 ? {} : { subagentCatalog: session.catalog }),
+      ...(session.subagentIdentity === undefined
+        ? {}
+        : { subagent: session.subagentIdentity }),
+      ...(session.subagentTiming === undefined
+        ? {}
+        : { subagentTiming: session.subagentTiming }),
+      ...(session.turnBoundary === undefined ? {} : { turnBoundary: session.turnBoundary }),
       // PC-10/D-16/C-03: open cards ride the baseline (absent when none).
       ...(Object.keys(session.cards.proposals).length === 0
         ? {}
@@ -1033,19 +1047,83 @@ function runPlan(session, rest, res, rpcId) {
  * settles its `subagentTiming` projection once its own follower (the provider's
  * mirror subsession) is attached — the same order the real host produces.
  */
-function spawnSubagent(session) {
-  const childId = "session-fake-child-1";
+function spawnSubagent(session, variant = "default") {
+  const specs = {
+    default: {
+      childId: "session-fake-child-1",
+      label: "Researcher",
+      name: "researcher",
+      descriptorLabel: "Researcher",
+    },
+    titled: {
+      childId: "session-fake-child-titled",
+      label: "Researcher",
+      name: "researcher",
+      descriptorLabel: "Researcher",
+      title: "You are a sub thread",
+    },
+    "missing-label": {
+      childId: "session-fake-child-missing-label",
+      name: "researcher",
+      descriptorLabel: "Fieldwork",
+    },
+    "name-only": {
+      childId: "session-fake-child-name-only",
+      name: "solo",
+    },
+    unlabeled: {
+      childId: "11111111-1111-4111-8111-111111111111",
+      mode: "one-shot",
+    },
+    active: {
+      childId: "session-fake-child-active",
+      label: "Still running",
+      name: "worker",
+      descriptorLabel: "Still running",
+      active: true,
+    },
+    failed: {
+      childId: "session-fake-child-failed",
+      label: "Broken task",
+      name: "worker",
+      descriptorLabel: "Broken task",
+      failed: true,
+    },
+    aborted: {
+      childId: "session-fake-child-aborted",
+      label: "Stopped task",
+      name: "worker",
+      descriptorLabel: "Stopped task",
+      aborted: true,
+    },
+    nested: {
+      childId: "session-fake-child-1",
+      label: "Researcher",
+      name: "researcher",
+      descriptorLabel: "Researcher",
+      nested: true,
+    },
+  };
+  const spec = specs[variant] ?? specs.default;
+  const childId = spec.childId;
+  const mode = spec.mode ?? "continuable";
   const entry = {
     childId,
     childCreatedAt: Date.now(),
     version: 3,
-    mode: "continuable",
-    label: "Researcher",
-    name: "researcher",
+    mode,
+    ...(spec.label === undefined ? {} : { label: spec.label }),
+    ...(spec.name === undefined ? {} : { name: spec.name }),
   };
   session.catalog = [
     // Projection shape (subagentCatalog carries `id`), not the event shape.
-    { id: childId, createdAt: entry.childCreatedAt, mode: "continuable", label: "Researcher", name: "researcher" },
+    {
+      id: childId,
+      createdAt: entry.childCreatedAt,
+      mode,
+      ...(spec.label === undefined ? {} : { label: spec.label }),
+      ...(spec.name === undefined ? {} : { name: spec.name }),
+    },
   ];
   broadcast(session, { type: "subagent/catalog", data: entry });
   const child = sessionOf(childId);
@@ -1053,10 +1131,96 @@ function spawnSubagent(session) {
   // origin:"subagent" plus the parent linkage the subagent address must match.
   child.origin = "subagent";
   child.parentSession = session.id;
+  if (spec.title !== undefined) child.title = spec.title;
+  if (spec.descriptorLabel !== undefined) {
+    child.subagentIdentity = { mode, label: spec.descriptorLabel, seq: 1 };
+  }
+  if (spec.active) {
+    activeSubagents.set(childId, child);
+    child.subagentTiming = {
+      settledMs: 100,
+      active: { since: Date.now() - 1000, through: Date.now() },
+    };
+    child.turnBoundary = { openTurnStartSeq: 1, lastTurn: 2 };
+  }
+  let nestedDone = false;
   const waitChild = setInterval(() => {
     if (child.follows.size === 0) return;
     clearInterval(waitChild);
+    if (spec.active) return;
     setTimeout(() => {
+      if (spec.nested && !nestedDone) {
+        nestedDone = true;
+        const grandchildId = "session-fake-grandchild-1";
+        const grandchildEntry = {
+          childId: grandchildId,
+          childCreatedAt: Date.now(),
+          version: 3,
+          mode: "continuable",
+          label: "Grandchild field task",
+          name: "grandchild-role",
+        };
+        child.catalog = [
+          {
+            id: grandchildId,
+            createdAt: grandchildEntry.childCreatedAt,
+            mode: "continuable",
+            label: "Grandchild field task",
+            name: "grandchild-role",
+          },
+        ];
+        const grandchild = sessionOf(grandchildId);
+        grandchild.origin = "subagent";
+        grandchild.parentSession = child.id;
+        grandchild.subagentIdentity = {
+          mode: "continuable",
+          label: "Grandchild field task",
+          seq: 1,
+        };
+        broadcast(child, { type: "subagent/catalog", data: grandchildEntry });
+        const waitGrandchild = setInterval(() => {
+          if (grandchild.follows.size === 0) return;
+          clearInterval(waitGrandchild);
+          setTimeout(() => {
+            grandchild.subagentTiming = {
+              settledMs: 321,
+              lastTurnCompleted: true,
+              lastTurnEndedAt: Date.now(),
+            };
+            grandchild.turnBoundary = { openTurnStartSeq: null, lastTurn: 1 };
+            broadcastProjection(grandchild, "subagentTiming", grandchild.subagentTiming);
+          }, 20);
+        }, 20);
+        setTimeout(() => clearInterval(waitGrandchild), 5_000);
+      }
+      if (spec.failed) {
+        broadcast(child, {
+          type: "turn/end",
+          data: { turn: 1, reason: { kind: "error", error: { message: "boom" } } },
+        });
+        child.subagentTiming = {
+          settledMs: 50,
+          lastTurnCompleted: false,
+          lastTurnEndedAt: Date.now(),
+        };
+        child.turnBoundary = { openTurnStartSeq: null, lastTurn: 1 };
+        broadcastProjection(child, "subagentTiming", child.subagentTiming);
+        return;
+      }
+      if (spec.aborted) {
+        broadcast(child, {
+          type: "turn/end",
+          data: { turn: 1, reason: { kind: "aborted", reason: { kind: "parent" } } },
+        });
+        child.subagentTiming = {
+          settledMs: 50,
+          lastTurnCompleted: false,
+          lastTurnEndedAt: Date.now(),
+        };
+        child.turnBoundary = { openTurnStartSeq: null, lastTurn: 1 };
+        broadcastProjection(child, "subagentTiming", child.subagentTiming);
+        return;
+      }
       broadcast(child, {
         type: "assistant/message",
         data: {
@@ -1067,13 +1231,40 @@ function spawnSubagent(session) {
         },
       });
       broadcast(child, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
-      broadcastProjection(child, "subagentTiming", {
+      child.subagentTiming = {
         settledMs: 1523,
         lastTurnCompleted: true,
-      });
+        lastTurnEndedAt: Date.now(),
+      };
+      child.turnBoundary = { openTurnStartSeq: null, lastTurn: 1 };
+      broadcastProjection(child, "subagentTiming", child.subagentTiming);
     }, 20);
   }, 20);
   setTimeout(() => clearInterval(waitChild), 5_000);
+}
+
+function finishActiveSubagent() {
+  const child = activeSubagents.get("session-fake-child-active");
+  if (child === undefined) return;
+  activeSubagents.delete("session-fake-child-active");
+  child.turn = 2;
+  broadcast(child, {
+    type: "assistant/message",
+    data: {
+      turn: 2,
+      step: 1,
+      message: { role: "assistant", content: [{ type: "text", text: "child finished" }] },
+      usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7, cacheReadTokens: 0 },
+    },
+  });
+  broadcast(child, { type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
+  child.subagentTiming = {
+    settledMs: 250,
+    lastTurnCompleted: true,
+    lastTurnEndedAt: Date.now(),
+  };
+  child.turnBoundary = { openTurnStartSeq: null, lastTurn: 2 };
+  broadcastProjection(child, "subagentTiming", child.subagentTiming);
 }
 
 /** The legacy commands/execute goal path now delegates to the goals/* service. */
@@ -1854,8 +2045,27 @@ function acceptPrompt(request, res, rpcId) {
         session.teamEnabled = !(session.teamEnabled === true);
         broadcast(session, { type: "team/mode", data: { enabled: session.teamEnabled } });
       }
-      if (text.includes("spawn-subagent")) {
-        spawnSubagent(session);
+      if (text.includes("spawn-subagent-titled")) {
+        spawnSubagent(session, "titled");
+      } else if (text.includes("spawn-subagent-missing-label")) {
+        spawnSubagent(session, "missing-label");
+      } else if (text.includes("spawn-subagent-name-only")) {
+        spawnSubagent(session, "name-only");
+      } else if (text.includes("spawn-subagent-unlabeled")) {
+        spawnSubagent(session, "unlabeled");
+      } else if (text.includes("spawn-subagent-active")) {
+        spawnSubagent(session, "active");
+      } else if (text.includes("spawn-subagent-failed")) {
+        spawnSubagent(session, "failed");
+      } else if (text.includes("spawn-subagent-aborted")) {
+        spawnSubagent(session, "aborted");
+      } else if (text.includes("spawn-subagent-nested")) {
+        spawnSubagent(session, "nested");
+      } else if (text.includes("spawn-subagent")) {
+        spawnSubagent(session, "default");
+      }
+      if (text.includes("finish-subagent-active")) {
+        finishActiveSubagent();
       }
       // Phase 3 (PC-10/D-16/C-03), 0.3.0-rc.1 shape: no propose_action tool call.
       // The card is the first valid `action-card` fenced JSON block in the answer
