@@ -1847,6 +1847,43 @@ describe("dsh-web provider", () => {
     expect(lastArgv).toContain("relay");
   });
 
+  it("serves the catalog from the running option-bearing host", async () => {
+    const h = await harness();
+    await h.request({
+      type: "session.open",
+      requestId: "option-host-open",
+      sessionId: "opt-host",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { isolate: false },
+      },
+    });
+    await h.wait(
+      (event) => event.type === "session.ready" && event.sessionId === "opt-host",
+    );
+    // After a plugin reload Paseo can reopen a session before warming the
+    // catalog. The catalog request has no provider options: it must use the
+    // running host, not compare an optionless launch and fail PROFILE_LOCKED.
+    await h.request({ type: "catalog", requestId: "catalog-after-option-host" });
+    const catalog = h.events.find(
+      (event) => event.type === "catalog" && event.requestId === "catalog-after-option-host",
+    );
+    if (catalog?.type !== "catalog") throw new Error("catalog missing");
+    expect(catalog.catalog.models.length).toBeGreaterThan(0);
+    expect(catalog.catalog.modes.map((mode: any) => mode.id)).toContain("plan");
+    expect(
+      h.events.some(
+        (event) =>
+          event.type === "request.failed" && event.requestId === "catalog-after-option-host",
+      ),
+    ).toBe(false);
+  });
+
   it("degrades loudly when the host refuses the interaction channel (S-02)", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {

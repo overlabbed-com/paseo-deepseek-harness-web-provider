@@ -834,7 +834,13 @@ function createConnection(
   ): Promise<void> {
     switch (input.type) {
       case "catalog": {
-        const started = await ensureHost({});
+        // A catalog request carries no provider options. When this connection
+        // already runs a host for open sessions (after a plugin reload Paseo
+        // can reopen sessions before its catalog warm), use that host:
+        // ensureHost({}) would hash an optionless launch, disagree with the
+        // running host and refuse with PROFILE_LOCKED, leaving the provider
+        // snapshot empty (no modes, no models) and new-agent creation blocked.
+        const started = host !== undefined && host.alive ? host : await ensureHost({});
         const value = await loadCatalog(started);
         emit({
           type: "catalog",
