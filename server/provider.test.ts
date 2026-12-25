@@ -766,8 +766,8 @@ describe("dsh-web provider", () => {
     const configs = events.filter((event) => event.type === "session.config");
     const latest = configs.at(-1);
     if (latest?.type !== "session.config") throw new Error("config missing");
-    // Plan is a toggle: the preset mode is untouched.
-    expect(latest.config.mode).toBe("standard");
+    // Plan is a toggle, and the session's current mode is Plan while it is on.
+    expect(latest.config.mode).toBe("plan");
   });
 
   it("opens a plan-mode session on the default preset with the plan switch on", async () => {
@@ -777,8 +777,9 @@ describe("dsh-web provider", () => {
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
     // Plan is not a preset: the session opens on the host's default preset and
-    // the switch is already on before the first turn.
-    expect(latest.config.mode).toBe("standard");
+    // the switch is already on before the first turn. The mode it reports is
+    // the synthetic Plan mode, not the preset it sits on.
+    expect(latest.config.mode).toBe("plan");
     expect(latest.config.settings).toEqual([
       expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
       expect.anything(),
@@ -799,7 +800,406 @@ describe("dsh-web provider", () => {
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
     // The preset lock must not trip: plan never calls selectPreset.
+    // The mode does stick: Paseo's picker reads this value back.
+    expect(latest.config.mode).toBe("plan");
+  });
+
+  it("applies the create-time Plan, Agent teams and Permissions picks on open", async () => {
+    const { cwd, request, events, wait } = await harness();
+    const picks = { plan_mode: true, agent_team: "on", permission_preset: "read-only" };
+    await request({
+      type: "session.open",
+      requestId: "open-with-picks",
+      sessionId: "s",
+      history: "skip",
+      config: {
+        cwd,
+        env: {},
+        // Only the current providerOptions channel carries the picks: the
+        // legacy settings map is empty, proving this path reads it.
+        settings: {},
+        providerOptions: picks,
+        mcpServers: {},
+        persist: true,
+      },
+    });
+    await wait(
+      (event) =>
+        event.type === "session.config" &&
+        event.config.mode === "plan" &&
+        event.config.settings.some(
+          (setting: any) => setting.id === "plan_mode" && setting.value === true,
+        ),
+    );
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.settings).toEqual([
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
+      expect.objectContaining({ id: "agent_team", type: "select", value: "on" }),
+      expect.objectContaining({ id: "permission_preset", type: "select", value: "read-only" }),
+    ]);
+    const records = await recordedRequests(cwd);
+    expect(records.filter((row) => row["method"] === "agentTeams/setEnabled")).toMatchObject([
+      { enabled: true },
+    ]);
+    expect(records.filter((row) => row["method"] === "permissionPresets/set")).toMatchObject([
+      { preset: "read-only" },
+    ]);
+  });
+
+  it("applies session options from the deprecated settings alias at open", async () => {
+    const { cwd, request, events, wait } = await harness();
+    await request({
+      type: "session.open",
+      requestId: "open-legacy-options",
+      sessionId: "s",
+      history: "skip",
+      config: {
+        cwd,
+        env: {},
+        settings: { plan_mode: true, agent_team: "on" },
+        mcpServers: {},
+        persist: true,
+      },
+    });
+    await wait(planToggle(true));
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.mode).toBe("plan");
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({ id: "agent_team", type: "select", value: "on" }),
+    );
+  });
+
+  it("applies a providerOptions-only configure patch (the current Paseo channel)", async () => {
+    const { cwd, open, request, events, wait } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "provider-options-team",
+      sessionId: "s",
+      changes: { providerOptions: { agent_team: "on" } },
+    });
+    await wait((event) => teamSetting(event, "on"));
+    await request({
+      type: "session.configure",
+      requestId: "provider-options-plan",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: true } },
+    });
+    await wait(planToggle(true));
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.mode).toBe("plan");
+    const records = await recordedRequests(cwd);
+    expect(records.some((row) => row["method"] === "agentTeams/setEnabled")).toBe(true);
+  });
+
+  it("refuses an unknown providerOptions key like an unknown legacy setting", async () => {
+    const { cwd, open, send, wait } = await harness();
+    await open();
+    const before = (await recordedRequests(cwd)).length;
+    await send({
+      type: "session.configure",
+      requestId: "provider-options-unknown",
+      sessionId: "s",
+      changes: { providerOptions: { nope: 1 } },
+    });
+    const failed = await wait(
+      (event) => event.type === "request.failed" && event.requestId === "provider-options-unknown",
+    );
+    if (failed.type !== "request.failed") throw new Error("failed missing");
+    expect(failed.error.code).toBe("UNSUPPORTED_SETTING");
+    expect(failed.error.message).toContain('"nope"');
+    expect((await recordedRequests(cwd)).slice(before).length).toBe(0);
+  });
+
+  it("validates every setting before any host write", async () => {
+    const { cwd, events, open, request, send, wait } = await harness();
+    await open();
+    const before = (await recordedRequests(cwd)).length;
+    await send({
+      type: "session.configure",
+      requestId: "invalid-combined",
+      sessionId: "s",
+      changes: {
+        providerOptions: { plan_mode: true, permission_preset: "no-such-preset" },
+      },
+    });
+    const failed = await wait(
+      (event) => event.type === "request.failed" && event.requestId === "invalid-combined",
+    );
+    if (failed.type !== "request.failed") throw new Error("failed missing");
+    expect(failed.error.code).toBe("INVALID_SETTING");
+    const rows = (await recordedRequests(cwd)).slice(before);
+    expect(
+      rows.some(
+        (row) => row["method"] === "commands/execute" || row["method"] === "permissionPresets/set",
+      ),
+    ).toBe(false);
+    // Provoke a config echo: a half-applied plan state would show up here.
+    await request({
+      type: "session.configure",
+      requestId: "after-invalid",
+      sessionId: "s",
+      changes: {},
+    });
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+    );
+  });
+
+  it("maps a null providerOptions value to the provider default (Paseo reset contract)", async () => {
+    const { open, request, events, wait } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "reset-setup",
+      sessionId: "s",
+      changes: { settings: { plan_mode: true, agent_team: "on" } },
+    });
+    await wait(planToggle(true));
+    await request({
+      type: "session.configure",
+      requestId: "reset-plan-and-team",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: null, agent_team: null } },
+    });
+    await wait(
+      (event) => event.type === "session.config" && event.config.mode === "standard",
+    );
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.settings).toEqual([
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+      expect.objectContaining({ id: "agent_team", type: "select", value: "off" }),
+      expect.anything(),
+    ]);
+    await request({
+      type: "session.configure",
+      requestId: "reset-permission-setup",
+      sessionId: "s",
+      changes: { settings: { permission_preset: "read-only" } },
+    });
+    await wait(permissionPreset("read-only"));
+    await request({
+      type: "session.configure",
+      requestId: "reset-permission",
+      sessionId: "s",
+      changes: { providerOptions: { permission_preset: null } },
+    });
+    // The fake catalog's defaultPreset is danger-full-access.
+    await wait(permissionPreset("danger-full-access"));
+  });
+
+  it("toggling the Plan setting off reports the recorded preset mode again", async () => {
+    const { open, request, events, wait } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "plan-setting-on",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: true } },
+    });
+    await wait((event) => event.type === "session.config" && event.config.mode === "plan");
+    await request({
+      type: "session.configure",
+      requestId: "plan-setting-off",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: false } },
+    });
+    await wait(
+      (event) => event.type === "session.config" && event.config.mode === "standard",
+    );
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
     expect(latest.config.mode).toBe("standard");
+  });
+
+  it("leaves plan mode when another preset is chosen before the first turn", async () => {
+    const { open, request, events, wait } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "plan-before-preset",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: true } },
+    });
+    await wait((event) => event.type === "session.config" && event.config.mode === "plan");
+    await request({
+      type: "session.configure",
+      requestId: "preset-after-plan",
+      sessionId: "s",
+      changes: { mode: "ptc" },
+    });
+    await wait((event) => event.type === "session.config" && event.config.mode === "ptc");
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+    );
+  });
+
+  it("reports Plan as the current mode and exits it without the post-turn preset lock", async () => {
+    const { open, prompt, request, events, wait } = await harness();
+    await open();
+    await prompt("hello");
+    await wait((event) => event.type === "session.turn" && event.state === "completed");
+    await request({
+      type: "session.configure",
+      requestId: "plan-after-turn",
+      sessionId: "s",
+      changes: { mode: "plan" },
+    });
+    await wait(
+      (event) => event.type === "session.config" && event.config.mode === "plan",
+    );
+    await request({
+      type: "session.configure",
+      requestId: "standard-after-plan",
+      sessionId: "s",
+      changes: { mode: "standard" },
+    });
+    await wait(
+      (event) => event.type === "session.config" && event.config.mode === "standard",
+    );
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.type === "request.failed" && event.requestId === "standard-after-plan",
+      ),
+    ).toBe(false);
+  });
+
+  it("does not re-run /plan when the plan state is already current", async () => {
+    const { cwd, open, request, wait } = await harness();
+    await open();
+    await request({
+      type: "session.configure",
+      requestId: "plan-once",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: true } },
+    });
+    await wait(planToggle(true));
+    const before = (await recordedRequests(cwd)).length;
+    await request({
+      type: "session.configure",
+      requestId: "plan-same-again",
+      sessionId: "s",
+      changes: { providerOptions: { plan_mode: true } },
+    });
+    expect((await recordedRequests(cwd)).length).toBe(before);
+  });
+
+  it("a reopened session adopts the host snapshot instead of reapplying stored options", async () => {
+    const { cwd, open, request, events, wait } = await harness();
+    await open("s", "plan");
+    await wait(planToggle(true));
+    await request({
+      type: "session.close",
+      requestId: "close-before-resume",
+      sessionId: "s",
+    });
+    const before = (await recordedRequests(cwd)).length;
+    await request({
+      type: "session.open",
+      requestId: "reopen-options",
+      sessionId: "s2",
+      history: "replay",
+      persistence: { version: 1, data: { sessionId: "session-fake-1" } },
+      config: {
+        cwd,
+        env: {},
+        settings: {},
+        // Stored options conflict with the host snapshot; the reopened
+        // session must keep the host's durable state and skip the retired
+        // permission value instead of failing the open.
+        providerOptions: { plan_mode: false, permission_preset: "custom" },
+        mcpServers: {},
+        persist: true,
+      },
+    });
+    const latest = events.findLast(
+      (event) => event.type === "session.config" && event.sessionId === "s2",
+    );
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.mode).toBe("plan");
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
+    );
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({
+        id: "permission_preset",
+        type: "select",
+        value: "workspace-write",
+      }),
+    );
+    const rows = (await recordedRequests(cwd)).slice(before);
+    expect(rows.some((row) => row["method"] === "commands/execute")).toBe(false);
+  });
+
+  it("skips a stale stored option on create instead of failing the open", async () => {
+    const { cwd, request, events, wait } = await harness();
+    await request({
+      type: "session.open",
+      requestId: "open-stale-option",
+      sessionId: "s",
+      history: "skip",
+      config: {
+        cwd,
+        env: {},
+        settings: {},
+        providerOptions: { permission_preset: "auto", plan_mode: true },
+        mcpServers: {},
+        persist: true,
+      },
+    });
+    await wait(planToggle(true));
+    const latest = events.findLast((event) => event.type === "session.config");
+    if (latest?.type !== "session.config") throw new Error("config missing");
+    expect(latest.config.mode).toBe("plan");
+    // The retired permission preset is skipped; the snapshot's value stands.
+    expect(latest.config.settings).toContainEqual(
+      expect.objectContaining({
+        id: "permission_preset",
+        type: "select",
+        value: "workspace-write",
+      }),
+    );
+  });
+
+  it("does not reapply the root's create options to a mirrored subagent child", async () => {
+    const { cwd, request, prompt, wait } = await harness();
+    await request({
+      type: "session.open",
+      requestId: "open-root-team",
+      sessionId: "s",
+      history: "skip",
+      config: {
+        cwd,
+        env: {},
+        settings: {},
+        providerOptions: { agent_team: "on" },
+        mcpServers: {},
+        persist: true,
+      },
+    });
+    await prompt("spawn-subagent");
+    await wait(
+      (event) => event.type === "session.ready" && event.sessionId === "session-fake-child-1",
+    );
+    const calls = (await recordedRequests(cwd)).filter(
+      (row) => row["method"] === "agentTeams/setEnabled",
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ enabled: true });
   });
 
   it("adopts the preset the host says the agent is composed under (0.3.0)", async () => {
