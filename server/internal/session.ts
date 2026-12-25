@@ -299,6 +299,44 @@ function teamSelection(value: unknown): boolean | undefined {
   if (value === "off" || value === false) return false;
   return undefined;
 }
+/**
+ * The three options a Paseo session can change while it is open. DSH boot
+ * options (`profile`, `patch`, `isolate`) also ride `providerOptions`, but
+ * they are read once by `optionsOf` and are not session settings.
+ */
+const LIVE_SETTING_IDS = [
+  PLAN_SETTING_ID,
+  PERMISSION_SETTING_ID,
+  AGENT_TEAM_SETTING_ID,
+] as const;
+
+/**
+ * The session-scoped options carried by an open request's two option
+ * channels. Paseo currently sends the same map as `providerOptions` and as
+ * the deprecated `settings` alias; take either, with the current name
+ * winning. An explicit `mode: "plan"` is authoritative over a stale
+ * `plan_mode` option remembered by the draft: the mode's own path applies it.
+ * In the other direction a `plan_mode` option stays authoritative while mode
+ * names a preset: Paseo's draft Plan-mode toggle changes only the option and
+ * leaves the preset mode field at `standard`, so `plan_mode: true` there is
+ * the user's Plan selection, not a conflict.
+ */
+function initialSessionSettings(
+  config: Pick<ProviderSessionConfig, "settings" | "providerOptions" | "mode">,
+): Record<string, unknown> {
+  const settings: Record<string, unknown> = {};
+  for (const key of LIVE_SETTING_IDS) {
+    const fromProvider =
+      config.providerOptions !== undefined && Object.hasOwn(config.providerOptions, key)
+        ? config.providerOptions[key]
+        : undefined;
+    const value =
+      fromProvider !== undefined ? fromProvider : config.settings?.[key];
+    if (value !== undefined) settings[key] = value;
+  }
+  if (config.mode === PLAN_MODE_ID) delete settings[PLAN_SETTING_ID];
+  return settings;
+}
 const INTERRUPT_SETTLE_MS = 10_000;
 /** Capped exponential backoff for streams that fail for a non-transient reason. */
 const STREAM_RETRY_BASE_MS = 1_000;
@@ -554,6 +592,8 @@ export class Session {
       }
     | undefined;
   private permissionPreset: string | undefined;
+  /** The host's own default preset; Paseo's `null` option reset returns here. */
+  private permissionDefaultPreset: string | undefined;
   private permissionOptions: Array<{ value: string; name: string; description?: string }> = [];
   /**
    * One-shot prefix for a Flowly-managed session: the flowly skill text plus
@@ -886,6 +926,14 @@ export class Session {
     // host's own selection and would otherwise overwrite what we just set.
     await this.applyRequestedModel();
     await this.loadPermissionCatalog();
+    if (createdFresh) {
+      // Paseo's create screen sends the selected Plan mode, Agent teams and
+      // Permissions as option values in the new-session request. Apply them
+      // before the first config echo; configure is not called for a new agent.
+      // A resumed session adopts the host's durable state instead: reapplying
+      // stored options could override that snapshot (and replay /plan notices).
+      await this.applyCreateRequestSettings();
+    }
     this.emitConfig();
     await this.loadCommands();
     this.logCapabilitySummary();
@@ -936,33 +984,14 @@ export class Session {
 
   async configure(changes: ProviderConfigChanges): Promise<void> {
     if (this.closed) throw new DshError("DSH session is closed", "SESSION_CLOSED");
-    const settings = changes.settings ?? {};
-    for (const key of Object.keys(settings)) {
-      if (key !== PLAN_SETTING_ID && key !== PERMISSION_SETTING_ID && key !== AGENT_TEAM_SETTING_ID) {
-        throw new DshError(`DSH has no setting ${JSON.stringify(key)}`, "UNSUPPORTED_SETTING");
-      }
-    }
-    const rawTeam = settings[AGENT_TEAM_SETTING_ID];
-    const team = teamSelection(rawTeam);
-    if (rawTeam !== undefined && team === undefined) {
-      throw new DshError('The agent_team setting must be "on" or "off"', "INVALID_SETTING");
-    }
-    if (typeof settings[PLAN_SETTING_ID] === "boolean") {
-      const active = settings[PLAN_SETTING_ID];
-      await this.runLine(active ? "/plan" : "/plan off");
-      this.planActive = active;
-    }
-    await this.applyPermissionSetting(settings[PERMISSION_SETTING_ID]);
-    if (team !== undefined) {
-      // D-23a: the real host method; the `team/mode` event on the follow
-      // confirms the selection and re-emits the config echo.
-      const result = await this.options.wire.call("agentTeams/setEnabled", {
-        agentId: this.nativeId,
-        enabled: team,
-      });
-      if (!result.ok) throw new DshError(result.error.message, result.error.code);
-      this.teamEnabled = team;
-    }
+    // Paseo's current SDK names the live option map `providerOptions`; older
+    // Paseo sends the deprecated `settings` alias (usually both). Merge them
+    // so either channel applies, with the current name winning.
+    const settings: Record<string, unknown> = {
+      ...(changes.settings ?? {}),
+      ...(changes.providerOptions ?? {}),
+    };
+    await this.applySessionSettings(settings);
     if (changes.mode !== undefined && changes.mode !== null) {
       if (changes.mode === PLAN_MODE_ID) {
         // Plan is a switch, not a preset: toggling it must not trip the
@@ -971,12 +1000,123 @@ export class Session {
           await this.runLine("/plan");
           this.setPlan(true, false);
         }
+      } else if (this.planActive) {
+        // Leaving Plan from the mode picker targets the recorded preset.
+        // selectPreset refuses after the first turn, so only call it for a
+        // genuinely different preset; the recorded one is just plan off.
+        if (changes.mode !== this.currentPreset) await this.selectPreset(changes.mode);
+        await this.runLine("/plan off");
+        this.setPlan(false, false);
       } else {
         await this.selectPreset(changes.mode);
       }
     }
     await this.applyModelSelection(changes);
     this.emitConfig();
+  }
+
+  /**
+   * Validate one session-settings patch and map Paseo's `null` reset marker to
+   * the provider default for that key. Nothing is written here, so an invalid
+   * value cannot leave an earlier setting applied. DSH's own defaults are Plan
+   * off and Agent teams off; the permission default is the host catalog's
+   * `defaultPreset`.
+   */
+  private normalizeSessionSettings(settings: Record<string, unknown>): {
+    planMode?: boolean;
+    agentTeam?: boolean;
+    permissionPreset?: string;
+  } {
+    for (const key of Object.keys(settings)) {
+      if (key !== PLAN_SETTING_ID && key !== PERMISSION_SETTING_ID && key !== AGENT_TEAM_SETTING_ID) {
+        throw new DshError(`DSH has no setting ${JSON.stringify(key)}`, "UNSUPPORTED_SETTING");
+      }
+    }
+    const rawPlan = settings[PLAN_SETTING_ID];
+    let planMode: boolean | undefined;
+    if (rawPlan === null) planMode = false;
+    else if (rawPlan !== undefined) {
+      if (typeof rawPlan !== "boolean") {
+        throw new DshError("The plan_mode setting must be a boolean", "INVALID_SETTING");
+      }
+      planMode = rawPlan;
+    }
+    const rawTeam = settings[AGENT_TEAM_SETTING_ID];
+    let agentTeam: boolean | undefined;
+    if (rawTeam === null) agentTeam = false;
+    else if (rawTeam !== undefined) {
+      agentTeam = teamSelection(rawTeam);
+      if (agentTeam === undefined) {
+        throw new DshError('The agent_team setting must be "on" or "off"', "INVALID_SETTING");
+      }
+    }
+    const rawPermission = settings[PERMISSION_SETTING_ID];
+    let permissionPreset: string | undefined;
+    if (rawPermission === null) {
+      permissionPreset = this.permissionDefaultPreset;
+    } else if (rawPermission !== undefined) {
+      if (typeof rawPermission !== "string") {
+        throw new DshError("The permission preset must be a string", "INVALID_SETTING");
+      }
+      if (!this.permissionOptions.some((option) => option.value === rawPermission)) {
+        throw new DshError(
+          `DSH has no permission preset ${JSON.stringify(rawPermission)}`,
+          "INVALID_SETTING",
+        );
+      }
+      permissionPreset = rawPermission;
+    }
+    return {
+      ...(planMode === undefined ? {} : { planMode }),
+      ...(agentTeam === undefined ? {} : { agentTeam }),
+      ...(permissionPreset === undefined ? {} : { permissionPreset }),
+    };
+  }
+
+  /**
+   * Apply the three session-scoped options: Plan mode, Agent teams and the
+   * permission preset. `configure` calls this for a live change; `open` calls
+   * it once for the options Paseo supplied with the open request. All values
+   * are validated before the first host write.
+   */
+  private async applySessionSettings(settings: Record<string, unknown>): Promise<void> {
+    const next = this.normalizeSessionSettings(settings);
+    if (next.planMode !== undefined && next.planMode !== this.planActive) {
+      const active = next.planMode;
+      await this.runLine(active ? "/plan" : "/plan off");
+      this.planActive = active;
+    }
+    await this.applyPermissionSetting(next.permissionPreset);
+    if (next.agentTeam !== undefined) {
+      // D-23a: the real host method; the `team/mode` event on the follow
+      // confirms the selection and re-emits the config echo.
+      const result = await this.options.wire.call("agentTeams/setEnabled", {
+        agentId: this.nativeId,
+        enabled: next.agentTeam,
+      });
+      if (!result.ok) throw new DshError(result.error.message, result.error.code);
+      this.teamEnabled = next.agentTeam;
+    }
+  }
+
+  /**
+   * Apply the options Paseo's create request carried. Creation is the only
+   * time stored options are applied: a resumed session keeps the durable host
+   * state the snapshot just adopted. A remembered preference can outlive the
+   * host catalog (for example a retired permission preset), so a value this
+   * host cannot accept is skipped here instead of failing the create.
+   */
+  private async applyCreateRequestSettings(): Promise<void> {
+    const accepted: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(initialSessionSettings(this.config))) {
+      try {
+        this.normalizeSessionSettings({ [key]: value });
+        accepted[key] = value;
+      } catch (error) {
+        console.log(`[dsh-web] ignoring stored ${key} option on create: ${asErrorMessage(error)}`);
+      }
+    }
+    await this.applySessionSettings(accepted);
   }
 
   async interrupt(): Promise<void> {
@@ -3895,7 +4035,7 @@ export class Session {
     const result = await this.options.wire.call("permissionPresets/catalog", {});
     this.noteCapability("permissionPresets/catalog", result);
     if (!result.ok) return;
-    const value = result.value as { options?: unknown } | null;
+    const value = result.value as { options?: unknown; defaultPreset?: unknown } | null;
     if (!Array.isArray(value?.options)) return;
     const options: Array<{ value: string; name: string; description?: string }> = [];
     for (const entry of value.options) {
@@ -3909,6 +4049,10 @@ export class Session {
       });
     }
     this.permissionOptions = options;
+    this.permissionDefaultPreset =
+      typeof value.defaultPreset === "string" && value.defaultPreset !== ""
+        ? value.defaultPreset
+        : undefined;
   }
 
   private async loadPresets(): Promise<void> {
@@ -4173,11 +4317,15 @@ export class Session {
 
   private emitConfig(): void {
     const catalog = this.options.catalog()?.catalog;
-    const { modes, mode } = modesFromPresets(
+    const { modes, mode: presetMode } = modesFromPresets(
       this.presets,
       this.currentPreset,
       this.recordedPresetFallback(),
     );
+    // Plan is a switch rather than a preset, but it is still the session's
+    // current mode: Paseo's mode picker reads this field, and reporting the
+    // underlying preset here made a Plan selection snap straight back.
+    const mode = this.planActive ? PLAN_MODE_ID : presetMode;
     this.options.emit({
       type: "session.config",
       sessionId: this.options.id,

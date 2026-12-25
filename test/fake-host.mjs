@@ -848,6 +848,7 @@ function dispatchCommand(method, request, res, rpcId) {
   }
   const session = sessionOf(request.agentId);
   const line = String(request.line ?? "");
+  void record("commands/execute", { agentId: request.agentId, line });
   const name = line.slice(1).split(" ")[0] ?? "";
   const rest = line.slice(1 + name.length).trim();
   if (name === "plan") {
