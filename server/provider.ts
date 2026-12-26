@@ -385,6 +385,7 @@ function createConnection(
   let hostIdentity: string | undefined;
   let hostLease: SharedHost | undefined;
   let catalog: CatalogValue | null = null;
+  let catalogRead: Promise<CatalogValue | null> | undefined;
   /** Host-level operations (catalog, sessions, schedule.*, terminal.*) stay in order with each other. */
   let hostQueue = Promise.resolve();
   /** Per-session chains: one session's slow call must never block another session. */
@@ -497,6 +498,16 @@ function createConnection(
   }
 
   /**
+   * Host-level calls without provider options must reuse the running host.
+   * ensureHost({}) hashes an optionless launch and would disagree with a host
+   * started with --patch, so it can fail with PROFILE_LOCKED while sessions are
+   * open. Only a connection without a live host may create the default one.
+   */
+  async function ensureLiveHost(): Promise<DshHost> {
+    return host !== undefined && host.alive ? host : await ensureHost({});
+  }
+
+  /**
    * PC-17: drift is visible, not discovered. One line at host start states the
    * inbound contract this provider asserts, so a Paseo release that renames a
    * verb or a field arrives as this line rather than as a half-working feature
@@ -534,8 +545,32 @@ function createConnection(
           "PROFILE_LOCKED",
         );
       }
+      // A provider-option open is about to replace the warm host. Let its
+      // in-flight catalog read finish first: releasing the host aborts the
+      // wire call, and the snapshot manager turns an aborted read into a
+      // successful empty catalog that stays cached until a manual refresh.
+      // The read normally takes a few hundred milliseconds; bound the wait so
+      // a wedged host cannot delay session creation for the wire timeout.
+      const read = catalogRead;
+      if (read !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            read.then(
+              () => undefined,
+              () => undefined,
+            ),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 5_000);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
       detachEvents();
       catalog = null;
+      catalogRead = undefined;
       const previousLease = hostLease;
       host = undefined;
       hostProfile = undefined;
@@ -584,6 +619,7 @@ function createConnection(
       hostIdentity = undefined;
       hostLease = undefined;
       catalog = null;
+      catalogRead = undefined;
       for (const session of sessions.values()) {
         session.hostFailed("The dsh web host exited");
       }
@@ -799,23 +835,35 @@ function createConnection(
 
   async function loadCatalog(target: DshHost): Promise<CatalogValue | null> {
     if (catalog !== null) return catalog;
-    const result = await readCatalog(target);
-    if (!result.ok) return null;
-    const value = catalogFromHost(result.value);
-    if (value === null) return null;
-    // The agent presets are the provider's modes, and the create screen reads
-    // them from this catalog — not only from a session's config.
-    const presets = await presetsOfHost(target.wire);
-    if (presets.length > 0) {
-      const { modes, mode } = modesFromPresets(presets, undefined);
-      value.catalog = {
-        ...value.catalog,
-        modes,
-        ...(mode === undefined ? {} : { defaultMode: mode }),
-      };
+    if (catalogRead !== undefined) return catalogRead;
+    const read = (async (): Promise<CatalogValue | null> => {
+      const result = await readCatalog(target);
+      if (!result.ok) throw new DshError(result.error.message, result.error.code);
+      const value = catalogFromHost(result.value);
+      if (value === null) return null;
+      // The agent presets are the provider's modes, and the create screen reads
+      // them from this catalog — not only from a session's config.
+      const presets = await presetsOfHost(target.wire);
+      if (presets.length > 0) {
+        const { modes, mode } = modesFromPresets(presets, undefined);
+        value.catalog = {
+          ...value.catalog,
+          modes,
+          ...(mode === undefined ? {} : { defaultMode: mode }),
+        };
+      }
+      // A read that finishes after its host was replaced belongs to the old
+      // host. Return it to its own caller, but never install it as the
+      // replacement host's catalog.
+      if (host === target && host.alive) catalog = value;
+      return value;
+    })();
+    catalogRead = read;
+    try {
+      return await read;
+    } finally {
+      if (catalogRead === read) catalogRead = undefined;
     }
-    catalog = value;
-    return catalog;
   }
 
   async function presetsOfHost(wire: DshWire): Promise<PresetEntry[]> {
@@ -840,12 +888,18 @@ function createConnection(
         // ensureHost({}) would hash an optionless launch, disagree with the
         // running host and refuse with PROFILE_LOCKED, leaving the provider
         // snapshot empty (no modes, no models) and new-agent creation blocked.
-        const started = host !== undefined && host.alive ? host : await ensureHost({});
+        const started = await ensureLiveHost();
         const value = await loadCatalog(started);
+        if (value === null) {
+          throw new DshError(
+            "The DSH model catalog is empty or unavailable",
+            "CATALOG_UNAVAILABLE",
+          );
+        }
         emit({
           type: "catalog",
           requestId: input.requestId,
-          catalog: value?.catalog ?? emptyCatalog(),
+          catalog: value.catalog,
         });
         return;
       }
@@ -1008,7 +1062,7 @@ function createConnection(
         // visible row (archived ones included — measured live 2026-11-17), so
         // the workspace archive set is read fresh per request from the
         // workspace/follow baseline and the rows are filtered here.
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const listed = await started.wire.call("session/list", { _request: {} });
         if (!listed.ok) throw new DshError(listed.error.message, listed.error.code);
         const rows = (
@@ -1051,7 +1105,7 @@ function createConnection(
         // wire's refusals (workspace/session-active, session/not-found) are
         // rethrown, so Paseo sees request.failed instead of a pretend success.
         const sessionId = persistenceSchema.parse(input.persistence).data.sessionId;
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const result = await started.wire.call(
           input.type === "session.archive"
             ? "workspace/archiveSession"
@@ -1091,7 +1145,7 @@ function createConnection(
         // no schedule surface yet, so the daemon cannot send these today; the
         // provider accepts them so the verbs exist the moment its union grows.
         assertInbound(input);
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const method = input.type.replace(".", "/");
         const result = await started.wire.call(
           method,
@@ -1118,7 +1172,7 @@ function createConnection(
         // D-04: the Session-level terminal surface, provider-side like the
         // schedule.* verbs (Paseo's union cannot send them yet).
         assertInbound(input);
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         await dispatchTerminal(started, input as TerminalVerbInput);
         return;
       }

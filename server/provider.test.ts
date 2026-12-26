@@ -1884,6 +1884,73 @@ describe("dsh-web provider", () => {
     ).toBe(false);
   });
 
+  it("keeps the model catalog when a provider-option session replaces the warming host", async () => {
+    const h = await harness({ env: { DSH_FAKE_DELAY_ENDPOINTS: "models/catalog:600" } });
+    await h.send({
+      type: "session.open",
+      requestId: "race-open",
+      sessionId: "race-session",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { isolate: false },
+      },
+    });
+    await h.send({ type: "catalog", requestId: "race-catalog" });
+    const catalog = await h.wait(
+      (event) => event.type === "catalog" && event.requestId === "race-catalog",
+      20_000,
+    );
+    if (catalog?.type !== "catalog") throw new Error("catalog missing after host replacement");
+    expect(catalog.catalog.models.length).toBeGreaterThan(0);
+    expect(catalog.catalog.modes.map((mode: any) => mode.id)).toContain("plan");
+    expect(
+      h.events.some(
+        (event) => event.type === "request.failed" && event.requestId === "race-catalog",
+      ),
+    ).toBe(false);
+  }, 25_000);
+
+  it("archives through the running option-bearing host without PROFILE_LOCKED", async () => {
+    const h = await harness();
+    await h.request({
+      type: "session.open",
+      requestId: "option-archive-open",
+      sessionId: "option-archive",
+      history: "skip",
+      config: {
+        cwd: h.cwd,
+        env: {},
+        settings: {},
+        mcpServers: {},
+        persist: true,
+        providerOptions: { isolate: false },
+      },
+    });
+    await h.request({
+      type: "session.archive",
+      requestId: "option-archive",
+      // An idle pre-existing session: the point of this test is that the
+      // option-bearing live host is reused, not that an active session can be
+      // archived.
+      persistence: { version: 1, data: { sessionId: "session-beta" } },
+    });
+    expect(
+      h.events.some(
+        (event) => event.type === "request.failed" && event.requestId === "option-archive",
+      ),
+    ).toBe(false);
+    expect(
+      h.events.some(
+        (event) => event.type === "request.completed" && event.requestId === "option-archive",
+      ),
+    ).toBe(true);
+  });
+
   it("degrades loudly when the host refuses the interaction channel (S-02)", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
