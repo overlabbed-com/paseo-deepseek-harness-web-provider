@@ -248,6 +248,11 @@ after Allow.
 - The host's launch token rotates on every host restart; the provider boots
   its own host, so this only matters if you also drive the same profile from
   the DSH web UI.
+- `npm run test:openspec` requires `npm ci` first. The script runs the pinned
+  `@fission-ai/openspec` `2.4.2` CLI from `node_modules/.bin`; on a clean
+  checkout before `npm ci` it fails with `openspec: not found` (or a shell
+  `command not found`). Recover with `npm ci && npm run test:openspec`. See
+  [AGENTS.md](AGENTS.md) for the OpenSpec workflow.
 
 ## Development
 
