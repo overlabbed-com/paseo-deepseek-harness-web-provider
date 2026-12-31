@@ -10,7 +10,7 @@
         "const current = await target.wire.call(\"session/modelCatalog\", {});"
       ]
     ],
-    "test": "npx vitest run server/provider.test.ts"
+    "test": "npx vitest run server/provider.test.ts -t \"reads the 0.3.0-rc.1 catalog name and falls back to the 0.2.2-rc.5 one\""
   },
   {
     "name": "card-act-old-key",
