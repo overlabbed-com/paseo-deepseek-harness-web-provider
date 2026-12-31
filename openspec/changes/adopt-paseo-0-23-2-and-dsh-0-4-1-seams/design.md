@@ -334,9 +334,14 @@ See `proposal.md` for motivation. The design rests on this measured state:
 
 - **Idle prompt delivery** — the provider waits inside `configure` for a Paseo
   permission answer. If Paseo does not render or answer the card for an idle
-  session, configure hangs and the gate fails. Mitigation: the rollout runs the
-  idle-prompt checkpoint before the runtime update; cancellation paths settle
-  the wait; a failure stops and brings back a Paseo-plugin fallback design.
+  session, configure hangs and the gate fails. Live verification on Paseo
+  0.23.2 showed the card renders and answers, but a message send or agent
+  delete queues behind Paseo's agent lifecycle lock and never reaches the
+  provider as `clearPendingPermissions` or `session.close`; both wait until the
+  card is answered or the client gives up. No preset write occurs. Mitigation:
+  answer or cancel the card before other actions until a fallback gate or a
+  decoupled acknowledgement path lands; the change stays unarchived until that
+  decision.
 - **Warning copy drift** — DSH may change its English wording. Mitigation:
   tests pin the copy, adapt it to preset selection, and cover other flagged
   presets with a generic risk sentence; refresh the port when DSH wording
