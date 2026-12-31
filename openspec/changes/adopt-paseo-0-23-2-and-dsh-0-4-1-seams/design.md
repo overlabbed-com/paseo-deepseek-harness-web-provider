@@ -5,9 +5,9 @@
 See `proposal.md` for motivation. The design rests on this measured state:
 
 - **Paseo:** `paseo --version` reports `0.23.2`. The provider's `package.json`
-  declared `@getpaseo/plugin` `^0.22.4`; the installed SDK is `0.23.2`.
+  declared `@getpaseo/plugin` `^0.22.4`; the installed package is `0.23.2`.
   `ProviderInput` in `@getpaseo/plugin/dist/server/provider.d.ts` still has the
-  same 13 verbs, and the provider's advertised capability list is unchanged.
+  same 13 verbs, and the provider advertises the same capability list.
   Paseo 0.23.2 adds the surroundings the provider now uses: `instance`
   (`ProviderInstanceHooks` with `instanceSettings` fields/schema and
   `resolveInstance` env/unsetEnv/args), `PluginServerContext.dataDir`, the
@@ -31,8 +31,8 @@ See `proposal.md` for motivation. The design rests on this measured state:
   `agentPresets/select`, `permissionPresets/catalog`, `session/prompt`).
 - **Baseline diff 0.4.0-alpha.1 → 0.4.0-alpha.2:** the report records
   `session/search` removed and `session/searchStream` added. The provider sends
-  `session/searchStream` on the picker query path now, collects its `matches`
-  batches through the `done` frame, and falls back to title-substring matching,
+  `session/searchStream` on the picker query path now. It collects its `matches`
+  batches through the `done` frame and falls back to title-substring matching,
   loudly, when the host has no index, lacks the method, or the stream fails or
   times out. The refreshed `surface/report-0.4.0-alpha.2.md` has no structural
   break against the updated seam inventory.
@@ -53,15 +53,15 @@ See `proposal.md` for motivation. The design rests on this measured state:
     `ptc` → Agent Mode, `minimal` → Minimal mode; `cordis` is a recorded legacy
     alias the host resolves to `standard`.
 - **Provider state before this change:** `session.config` emitted the deprecated
-  `settings` array; `requiresConfirmation` and `admitted` were ignored; a
-  recorded preset absent from the roster was labelled by `agentPresets/label`
-  without following its effective id; the plugin hardcoded
+  `settings` array. The provider ignored `requiresConfirmation` and `admitted`.
+  It labelled a recorded preset absent from the roster by `agentPresets/label`
+  without following its effective id. It hardcoded
   `<PASEO_HOME>/plugin-data/dsh-web-provider` and registered no `instance`
   hooks.
 - **Deployment state:** the installed plugin serves commit `4048bb7`, the
   catalog warm-race fix. The work branch carries its cherry-pick as `1205c89`
-  (current HEAD). Rollout and rollback must preserve that commit; it is not
-  replaced or reverted.
+  (current head commit). Rollout and rollback must preserve that commit; do not
+  replace or revert it.
 - Paseo's provider settings picker has no interception hook for a provider
   option selection, and DSH browser plugins do not run inside Paseo.
 
@@ -110,7 +110,7 @@ See `proposal.md` for motivation. The design rests on this measured state:
   run in Paseo.
 - The provider therefore owns the gate inside its live `session.configure`
   path and reuses Paseo's already-advertised `permission` capability:
-  - A preset is gated when the current catalog option has
+  - The provider gates a preset when the current catalog option has
     `requiresConfirmation: true` or its value is in the known risky set
     `{auto, danger-full-access}`. The known set covers DSH's unflagged Full
     access UI gate and an older/cached catalog without the flag.
@@ -153,8 +153,8 @@ See `proposal.md` for motivation. The design rests on this measured state:
   - Blocking `session.open` on a prompt for a stored gated option: the user did
     not request a change on open; a notice with an explicit select is better.
 - **Fallback gate:** the idle permission-prompt checkpoint is a go/no-go step
-  in rollout. If an idle session's prompt is not rendered or answered, or the
-  waiting configure does not settle, stop and bring back a Paseo-plugin
+  in rollout. If Paseo does not render or answer an idle session's prompt, or
+  the waiting configure does not settle, stop and bring back a Paseo-plugin
   fallback design rather than shipping a partial gate.
 
 ### 2. Port DSH 0.4.1 warning copy statically
@@ -162,9 +162,9 @@ See `proposal.md` for motivation. The design rests on this measured state:
 - The Auto and Full access copy is a static English port of DSH 0.4.1's warning
   strings (Auto title, description, token-cost sentence; Full access title and
   description), adapted to selecting a preset for a session rather than making
-  it the new-session default. DSH's interactive reviewer-model picker,
-  settings button and "don't remind me" preference are replaced by a sentence
-  saying those controls stay in DSH.
+  it the new-session default. The provider replaces DSH's interactive
+  reviewer-model picker, settings button and "don't remind me" preference with
+  a sentence saying those controls stay in DSH.
 - Any other host-flagged preset uses its host name and description plus a
   generic sandbox-and-approval risk sentence; a missing description leaves the
   generic sentence alone, and a blank name falls back to the preset id.
@@ -179,7 +179,7 @@ See `proposal.md` for motivation. The design rests on this measured state:
   - Fetching warning text over a DSH endpoint: no such endpoint exists.
   - Carrying DSH's markdown links and interactive controls: Paseo renders them
     as inert text.
-- The copy is expected to drift when DSH changes wording; tests pin the current
+- Expect the copy to drift when DSH changes wording; tests pin the current
   strings and the generic fallback covers presets without a ported copy.
 
 ### 3. Publish `controls` plus committed `providerOptions`; keep accepting both channels
@@ -193,23 +193,24 @@ See `proposal.md` for motivation. The design rests on this measured state:
   (current name wins) and open reads either channel, so an older Paseo keeps
   working. `null` remains the reset marker; Plan and Agent teams reset to off
   and the permission preset resets to the host catalog's `defaultPreset`.
-- **Rejected alternatives:** emitting both channels (duplicates a value and
-  invites disagreement); reading only `providerOptions` (breaks older Paseo);
-  keeping `settings` (does not adopt the 0.23.2 contract and would leave the
-  composer without the new control metadata); dropping the permission select
-  (loses the entry point for the acknowledgement gate).
+- **Rejected alternatives:** emitting both channels duplicates a value and
+  invites disagreement. Reading only `providerOptions` breaks older Paseo.
+  Keeping `settings` does not adopt the 0.23.2 contract and would leave the
+  composer without the new control metadata. Dropping the permission select
+  loses the entry point for the acknowledgement gate.
 
 ### 4. Follow the effective preset through roster, label and event
 
-- `agentPresets/list` is parsed into offered presets plus an `unavailable` map,
-  `legacyIds` and `legacyEnabled`. The legacy metadata is normalized but does
-  not itself add hidden presets to Paseo's mode list; the provider reports the
-  host's offered list and uses `unavailable` only for a recorded or selected id
-  that is not offered.
-- When the recorded preset is not offered, the provider resolves it in order:
+- The provider parses `agentPresets/list` into offered presets plus an
+  `unavailable` map, `legacyIds` and `legacyEnabled`. The provider normalizes
+  the legacy metadata but does not itself add hidden presets to Paseo's mode
+  list. It reports the host's offered list and uses `unavailable` only for a
+  recorded or selected id that the host does not offer.
+- When the host does not offer the recorded preset, the provider resolves it in
+  order:
   1. the `unavailable` entry, whose `id` is the effective preset (for example
-     `cordis` → `standard`); if that effective id is offered, follow it and
-     report the effective id as current mode;
+     `cordis` → `standard`); if the host offers that effective id, follow it
+     and report the effective id as current mode;
   2. `agentPresets/label`, whose non-empty `id` is also the effective preset;
   3. older-host fallback: the recorded id with the label endpoint's name or the
      id itself.
@@ -218,14 +219,15 @@ See `proposal.md` for motivation. The design rests on this measured state:
   resolves its label asynchronously. Replay updates state without emitting a
   config echo.
 - Built-in labels without a published host name follow DSH 0.4.1: Legacy mode,
-  Chat mode, Agent Mode, Minimal mode. `cordis` is not given a separate Creator
-  label because the effective preset is `standard`.
+  Chat mode, Agent Mode, Minimal mode. The provider does not give `cordis` a
+  separate Creator label because DSH runs `standard`.
 - **Rejected alternatives:** reporting the recorded id while DSH runs the
-  effective preset (the mode picker would lie); keeping the old `Standard`/`PTC`/
-  `Creator`/`Minimal` labels; treating `legacyEnabled: false` as a provider-side
-  filter (DSH owns the Legacy switch; the roster already reflects it); populating
-  Paseo modes from `unavailable` (would offer hidden legacy presets); trusting
-  the generated result schema (it is empty for `agentPresets/list`).
+  effective preset would make the mode picker lie. Keeping the old
+  `Standard`/`PTC`/`Creator`/`Minimal` labels loses DSH 0.4.1's names.
+  Treating `legacyEnabled: false` as a provider-side filter ignores that DSH
+  owns the Legacy switch and the roster already reflects it. Populating Paseo
+  modes from `unavailable` would offer hidden legacy presets. Trusting the
+  generated result schema fails because it is empty for `agentPresets/list`.
 
 ### 5. Record prompt admission without changing Paseo's prompt result
 
@@ -233,7 +235,7 @@ See `proposal.md` for motivation. The design rests on this measured state:
   from the receipt and logs it with the queue/steer mode (`admitted=true`,
   `false`, or `unreported`). The turn-id mapping and
   `session.prompt_result` (`turn` or `steer`) stay unchanged.
-- **Rejected alternatives:** adding a Paseo "queued" result (the SDK's
+- **Rejected alternatives:** adding a Paseo "queued" result (the package's
   `session.prompt_result` union has no such variant), emitting a warning notice
   when `admitted` is false (a queued prompt is normal DSH behavior), or failing
   a prompt when the field is absent (older hosts omit it).
@@ -243,9 +245,10 @@ See `proposal.md` for motivation. The design rests on this measured state:
 - The three instance settings are plain field descriptors: `dshHome` (optional
   text, `~/.dsh` placeholder, blank means the daemon's ambient home),
   `defaultProfile` (text, default `web`) and `isolation` (select, default
-  `auto`: auto-detect, isolate, leave profile unchanged). Profile names are
-  validated as safe path segments, and a configured home is expanded from `~` /
-  `~/...`, required to be absolute and must already exist as a directory.
+  `auto`: auto-detect, isolate, leave profile unchanged). The provider
+  validates profile names as safe path segments. It expands a configured home
+  from `~` / `~/...`, requires an absolute path and checks that the directory
+  already exists.
 - `resolveInstance` is pure apart from that existence check. It returns
   `PASEO_DSH_PROFILE` and `PASEO_DSH_ISOLATE`, plus `DSH_HOME` for a configured
   home. A configured home also returns `unsetEnv: ["DEEPSEEK_API_KEY"]` so an
@@ -260,8 +263,8 @@ See `proposal.md` for motivation. The design rests on this measured state:
 - `provider.ts` reads `PASEO_DSH_PROFILE` and `PASEO_DSH_ISOLATE` back from
   `request.launch.env` and merges them under a session's `providerOptions`, so
   a per-session `profile` or `isolate` overrides the instance default while the
-  shared host is booted with the instance defaults. Malformed env values are
-  ignored and fall back to `web` / `auto` rather than failing a session.
+  shared host boots with the instance defaults. The provider ignores malformed
+  env values and falls back to `web` / `auto` rather than failing a session.
 - **Rejected alternatives:**
   - Declaring Paseo managed directories for the DSH home: Paseo's managed
     folder would be a new empty home, not the user's existing DSH data; moving
@@ -295,36 +298,37 @@ See `proposal.md` for motivation. The design rests on this measured state:
   `current` pointer the updater wrote. A daemon configured with a `dataDir`
   outside that layout is a configuration mismatch to resolve before a runtime
   update, not something the provider silently relocates.
-- **Rejected alternatives:** keeping the hardcoded convention (breaks an
-  explicit `dataDir` and splits state); storing runtime/usage under the plugin
-  checkout (deleted during an in-place update); changing the launcher to read a
-  hardcoded dataDir (the launcher is standalone and only has its environment);
-  ignoring `dataDir`.
+- **Rejected alternatives:** keeping the hardcoded convention breaks an explicit
+  `dataDir` and splits state. Storing runtime/usage under the plugin checkout
+  would lose it during an in-place update. Changing the launcher to read a
+  hardcoded dataDir fails because the launcher is standalone and only has its
+  environment. Ignoring `dataDir` is not an option.
 
 ### 8. Surface diff separates compatibility classes and the seam scanner accepts hyphens
 
-- Two snapshots are committed: `surface/surface-0.4.0-alpha.2.json` (baseline)
-  and `surface/surface-0.4.1-alpha.1.json` (target), with their reports.
+- The change commits two snapshots: `surface/surface-0.4.0-alpha.2.json`
+  (baseline) and `surface/surface-0.4.1-alpha.1.json` (target), with their
+  reports.
 - `tools/surface/diff-surface.mjs` classifies each changed provider seam leaf:
   description-only edits and optional additions to result or parameter schemas
-  are compatible; a result schema emptied while `result.typeSymbol` is
-  unchanged is a reflection gap; a same-named endpoint moved to another package
-  is compared against its new package; removals, changed parameter/result
-  types and `required` list changes remain breaking. The report lists breaking,
-  reflection-gap and compatible changes separately and says plainly when no
-  seam structurally broke.
+  count as compatible. The differ reports a reflection gap when a result schema
+  goes empty while `result.typeSymbol` stays unchanged. It compares a
+  same-named endpoint that moves to another package against its new package.
+  Removals, changed parameter/result types and `required` list changes remain
+  breaking. The report lists breaking, reflection-gap and compatible changes
+  separately and says plainly when no seam structurally broke.
 - `tools/surface/lib/seams.mjs` accepts a hyphen in the first path segment so
-  `agent-preset/selected` and `user-questions/request` are inventoried as
-  events/references instead of being dropped. `provider-seams.json` is
-  regenerated and `docs/seams.md` counts and adoption notes are updated; the
-  41 wire routes are unchanged because `session/searchStream` replaces the
+  the scanner inventories `agent-preset/selected` and `user-questions/request`
+  as events/references instead of dropping them. The provider regenerates
+  `provider-seams.json` and updates `docs/seams.md` counts and adoption notes.
+  The 41 wire routes stay the same because `session/searchStream` replaces the
   removed `session/search`.
 - **Rejected alternatives:** reporting every schema leaf change as breaking
-  (the 0.4.1 diff would claim breaking seams that do not change the wire
-  contract); suppressing the reflection gap (hides real schema loss); ignoring
-  moves (a package split could look like remove + add); leaving the unary
-  `session/search` call in place after its removal (the seam report caught the
-  real regression, so the streaming route is adopted instead).
+  would claim breaking seams that do not change the wire contract. Suppressing
+  the reflection gap hides real schema loss. Ignoring moves could make a
+  package split look like remove + add. Leaving the unary `session/search` call
+  in place after its removal would carry the real regression; the seam report
+  caught it, so the streaming route is adopted instead.
 
 ## Risks / Trade-offs
 
@@ -334,11 +338,11 @@ See `proposal.md` for motivation. The design rests on this measured state:
   idle-prompt checkpoint before the runtime update; cancellation paths settle
   the wait; a failure stops and brings back a Paseo-plugin fallback design.
 - **Warning copy drift** — DSH may change its English wording. Mitigation:
-  copy is pinned by tests, adapted to preset selection, and other flagged
-  presets use a generic risk sentence; refresh the port when DSH wording
+  tests pin the copy, adapt it to preset selection, and cover other flagged
+  presets with a generic risk sentence; refresh the port when DSH wording
   changes.
 - **Host flag coverage** — a future risky preset that the host neither flags
-  nor lists in the known set would not be gated. Mitigation: the DSH catalog
+  nor adds to the known set would go ungated. Mitigation: the DSH catalog
   contract marks confirmation presets; the known set covers the current
   unflagged Full access UI gate; review new DSH built-ins at each release.
 - **Stored gated option surprise** — a remembered Auto/Full access selection is
