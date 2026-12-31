@@ -44,7 +44,8 @@ fi
 # An absent/invalid managed pointer falls through with a warning.
 PASEO_HOME="${PASEO_HOME:-$HOME/.paseo}"
 export PASEO_HOME
-RUNTIMES_DIR="$PASEO_HOME/plugin-data/dsh-web-provider/runtimes"
+PLUGIN_DATA_DIR="${DSH_WEB_PLUGIN_DATA_DIR:-$PASEO_HOME/plugin-data/dsh-web-provider}"
+RUNTIMES_DIR="$PLUGIN_DATA_DIR/runtimes"
 if [ -n "${DSH_APP_BUNDLE:-}" ]; then
   APP="$DSH_APP_BUNDLE"
 elif [ -f "$RUNTIMES_DIR/current" ]; then

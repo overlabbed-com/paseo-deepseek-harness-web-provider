@@ -254,16 +254,13 @@ async function rawSession() {
 function permissionPreset(value: string) {
   return (event: TestEvent): boolean =>
     event.type === "session.config" &&
-    event.config.settings.some(
-      (setting: any) => setting.id === "permission_preset" && setting.value === value,
-    );
+    event.config.providerOptions?.permission_preset === value;
 }
 
 /** A config event whose plan-mode toggle reads `value`. */
 function planToggle(value: boolean) {
   return (event: TestEvent): boolean =>
-    event.type === "session.config" &&
-    event.config.settings.some((setting: any) => setting.id === "plan_mode" && setting.value === value);
+    event.type === "session.config" && event.config.providerOptions?.plan_mode === value;
 }
 
 /** Reads the fake host's request record (one JSON object per line). */
@@ -515,7 +512,9 @@ describe("dsh-web provider", () => {
     const config = events.find((event) => event.type === "session.config");
     if (config?.type !== "session.config") throw new Error("config missing");
     // The host's presets are the modes; the shipped ones have no published name,
-    // so the labels come from the DSH web UI's own mapping (cordis = Creator).
+    // so the labels come from DSH 0.4.1's built-in locale mapping. `cordis`
+    // stays in this fake roster as a legacy offered fixture, so it falls back
+    // to its id instead of a separate Creator label.
     expect(config.config.mode).toBe("standard");
     expect(config.config.modes.map((mode: any) => mode.id)).toEqual([
       "standard",
@@ -526,38 +525,55 @@ describe("dsh-web provider", () => {
       "plan",
     ]);
     expect(config.config.modes.map((mode: any) => mode.label)).toEqual([
-      "Standard",
-      "PTC",
-      "Creator",
-      "Minimal",
+      "Legacy mode",
+      "Agent Mode",
+      "cordis",
+      "Minimal mode",
       "Ops",
       "Plan",
     ]);
     // Plan is a toggle, the D-23a Agent teams dropdown rides the agentTeam
-    // projection, and the permission preset is a select: all three coexist.
-    expect(config.config.settings).toEqual([
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+    // projection, and the permission preset is a select: all three coexist as
+    // composer controls with their committed values in providerOptions.
+    expect(config.config.controls).toEqual([
       expect.objectContaining({
-        id: "agent_team",
+        type: "toggle",
+        key: "plan_mode",
+        label: "Plan",
+        defaultValue: false,
+      }),
+      expect.objectContaining({
         type: "select",
+        key: "agent_team",
         label: "Agent teams",
-        value: "off",
-        options: [
+        defaultValue: "off",
+        choices: [
           { label: "Off", value: "off" },
           { label: "On", value: "on" },
         ],
       }),
       expect.objectContaining({
-        id: "permission_preset",
         type: "select",
-        value: "workspace-write",
-        options: [
+        key: "permission_preset",
+        label: "Permissions",
+        defaultValue: "workspace-write",
+        choices: [
           { label: "Read Only", value: "read-only" },
           { label: "Workspace Write", value: "workspace-write" },
+          {
+            label: "Auto",
+            value: "auto",
+            description: "Automated review before commands run.",
+          },
           { label: "Full access", value: "danger-full-access" },
         ],
       }),
     ]);
+    expect(config.config.providerOptions).toEqual({
+      plan_mode: false,
+      agent_team: "off",
+      permission_preset: "workspace-write",
+    });
   });
 
   it("projects a prompt turn into prompt_result, turn, messages and usage", async () => {
@@ -780,11 +796,16 @@ describe("dsh-web provider", () => {
     // the switch is already on before the first turn. The mode it reports is
     // the synthetic Plan mode, not the preset it sits on.
     expect(latest.config.mode).toBe("plan");
-    expect(latest.config.settings).toEqual([
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
-      expect.anything(),
-      expect.anything(),
+    expect(latest.config.controls?.map((control: any) => control.key)).toEqual([
+      "plan_mode",
+      "agent_team",
+      "permission_preset",
     ]);
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: true,
+      agent_team: "off",
+      permission_preset: "workspace-write",
+    });
   });
 
   it("maps a configure to the plan mode onto the plan switch, not the preset", async () => {
@@ -827,17 +848,20 @@ describe("dsh-web provider", () => {
       (event) =>
         event.type === "session.config" &&
         event.config.mode === "plan" &&
-        event.config.settings.some(
-          (setting: any) => setting.id === "plan_mode" && setting.value === true,
-        ),
+        event.config.providerOptions?.plan_mode === true,
     );
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toEqual([
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
-      expect.objectContaining({ id: "agent_team", type: "select", value: "on" }),
-      expect.objectContaining({ id: "permission_preset", type: "select", value: "read-only" }),
+    expect(latest.config.controls?.map((control: any) => control.key)).toEqual([
+      "plan_mode",
+      "agent_team",
+      "permission_preset",
     ]);
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: true,
+      agent_team: "on",
+      permission_preset: "read-only",
+    });
     const records = await recordedRequests(cwd);
     expect(records.filter((row) => row["method"] === "agentTeams/setEnabled")).toMatchObject([
       { enabled: true },
@@ -866,8 +890,17 @@ describe("dsh-web provider", () => {
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
     expect(latest.config.mode).toBe("plan");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "agent_team", type: "select", value: "on" }),
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: true,
+      agent_team: "on",
+      permission_preset: "workspace-write",
+    });
+    expect(latest.config.controls).toContainEqual(
+      expect.objectContaining({
+        type: "select",
+        key: "agent_team",
+        choices: expect.arrayContaining([expect.objectContaining({ value: "on" })]),
+      }),
     );
   });
 
@@ -946,13 +979,14 @@ describe("dsh-web provider", () => {
     });
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
+    expect(latest.config.providerOptions).toMatchObject({ plan_mode: false });
+    expect(latest.config.controls).toContainEqual(
+      expect.objectContaining({ type: "toggle", key: "plan_mode" }),
     );
   });
 
   it("maps a null providerOptions value to the provider default (Paseo reset contract)", async () => {
-    const { open, request, events, wait } = await harness();
+    const { cwd, open, request, events, wait } = await harness();
     await open();
     await request({
       type: "session.configure",
@@ -972,11 +1006,16 @@ describe("dsh-web provider", () => {
     );
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toEqual([
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
-      expect.objectContaining({ id: "agent_team", type: "select", value: "off" }),
-      expect.anything(),
+    expect(latest.config.controls?.map((control: any) => control.key)).toEqual([
+      "plan_mode",
+      "agent_team",
+      "permission_preset",
     ]);
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: false,
+      agent_team: "off",
+      permission_preset: "workspace-write",
+    });
     await request({
       type: "session.configure",
       requestId: "reset-permission-setup",
@@ -990,8 +1029,16 @@ describe("dsh-web provider", () => {
       sessionId: "s",
       changes: { providerOptions: { permission_preset: null } },
     });
-    // The fake catalog's defaultPreset is danger-full-access.
-    await wait(permissionPreset("danger-full-access"));
+    // The fake catalog's defaultPreset is workspace-write. Matching the open
+    // event's workspace-write would pass vacuously, so read the config the
+    // completed configure emitted and the host's recorded write.
+    const afterReset = events.findLast((event) => event.type === "session.config");
+    if (afterReset?.type !== "session.config") throw new Error("config missing");
+    expect(afterReset.config.providerOptions.permission_preset).toBe("workspace-write");
+    const resetRows = (await recordedRequests(cwd)).filter(
+      (row) => row["method"] === "permissionPresets/set",
+    );
+    expect(resetRows.at(-1)).toMatchObject({ preset: "workspace-write" });
   });
 
   it("toggling the Plan setting off reports the recorded preset mode again", async () => {
@@ -1037,9 +1084,7 @@ describe("dsh-web provider", () => {
     await wait((event) => event.type === "session.config" && event.config.mode === "ptc");
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
-    );
+    expect(latest.config.providerOptions.plan_mode).toBe(false);
   });
 
   it("reports Plan as the current mode and exits it without the post-turn preset lock", async () => {
@@ -1067,9 +1112,7 @@ describe("dsh-web provider", () => {
     );
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: false }),
-    );
+    expect(latest.config.providerOptions.plan_mode).toBe(false);
     expect(
       events.some(
         (event) =>
@@ -1131,21 +1174,25 @@ describe("dsh-web provider", () => {
     );
     if (latest?.type !== "session.config") throw new Error("config missing");
     expect(latest.config.mode).toBe("plan");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "plan_mode", type: "toggle", value: true }),
-    );
-    expect(latest.config.settings).toContainEqual(
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: true,
+      agent_team: "off",
+      permission_preset: "workspace-write",
+    });
+    expect(latest.config.controls).toContainEqual(
       expect.objectContaining({
-        id: "permission_preset",
         type: "select",
-        value: "workspace-write",
+        key: "permission_preset",
+        choices: expect.arrayContaining([
+          expect.objectContaining({ value: "workspace-write" }),
+        ]),
       }),
     );
     const rows = (await recordedRequests(cwd)).slice(before);
     expect(rows.some((row) => row["method"] === "commands/execute")).toBe(false);
   });
 
-  it("skips a stale stored option on create instead of failing the open", async () => {
+  it("skips a stored gated permission preset on create instead of failing the open", async () => {
     const { cwd, request, events, wait } = await harness();
     await request({
       type: "session.open",
@@ -1165,14 +1212,27 @@ describe("dsh-web provider", () => {
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
     expect(latest.config.mode).toBe("plan");
-    // The retired permission preset is skipped; the snapshot's value stands.
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({
-        id: "permission_preset",
-        type: "select",
-        value: "workspace-write",
-      }),
-    );
+    // A create-time stored gated preset is advisory: it is skipped with a
+    // notice and no permission prompt, so the host's current value stands.
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.notice" &&
+          event.notice.title === "Stored permission preset not applied",
+      ),
+    ).toBe(true);
+    expect(events.some((event) => event.type === "session.permission")).toBe(false);
+    expect(latest.config.providerOptions).toEqual({
+      plan_mode: true,
+      agent_team: "off",
+      permission_preset: "workspace-write",
+    });
+    const rows = await recordedRequests(cwd);
+    expect(
+      rows.some(
+        (row) => row["method"] === "permissionPresets/set" && row["preset"] === "auto",
+      ),
+    ).toBe(false);
   });
 
   it("does not reapply the root's create options to a mirrored subagent child", async () => {
@@ -1302,8 +1362,9 @@ describe("dsh-web provider", () => {
     await wait(permissionPreset("read-only"));
     const latest = events.findLast((event) => event.type === "session.config");
     if (latest?.type !== "session.config") throw new Error("config missing");
-    expect(latest.config.settings).toContainEqual(
-      expect.objectContaining({ id: "permission_preset", value: "read-only" }),
+    expect(latest.config.providerOptions.permission_preset).toBe("read-only");
+    expect(latest.config.controls).toContainEqual(
+      expect.objectContaining({ type: "select", key: "permission_preset" }),
     );
   });
 
@@ -1996,10 +2057,15 @@ describe("dsh-web provider", () => {
       if (config?.type !== "session.config") throw new Error("config missing");
       // Plan is the provider's own mode and survives; the host's presets do not.
       expect(config.config.modes.map((mode: any) => mode.id)).toEqual(["plan"]);
-      expect(config.config.settings).toEqual([
-        expect.objectContaining({ id: "plan_mode" }),
-        expect.objectContaining({ id: "agent_team" }),
+      expect(config.config.controls).toEqual([
+        expect.objectContaining({ type: "toggle", key: "plan_mode" }),
+        expect.objectContaining({ type: "select", key: "agent_team" }),
       ]);
+      expect(config.config.providerOptions).toEqual({
+        plan_mode: false,
+        agent_team: "off",
+        permission_preset: "workspace-write",
+      });
       // One collected line names every endpoint's outcome, including the
       // unprobed upload path.
       const summary = logSpy.mock.calls
@@ -2586,12 +2652,12 @@ describe("dsh-web provider: Phase 2 subagents (PC-05/D-05) and team mode (D-23a)
 function teamSetting(event: TestEvent, value: "on" | "off"): boolean {
   return (
     event.type === "session.config" &&
-    event.config.settings.some(
-      (setting: any) =>
-        setting.type === "select" &&
-        setting.id === "agent_team" &&
-        setting.value === value &&
-        setting.options.some((option: any) => option.value === value),
+    event.config.providerOptions?.agent_team === value &&
+    event.config.controls?.some(
+      (control: any) =>
+        control.type === "select" &&
+        control.key === "agent_team" &&
+        control.choices?.some((option: any) => option.value === value),
     )
   );
 }
@@ -3124,7 +3190,7 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     expect(event.sessions.map((session: any) => session.cwd)).toEqual(["/tmp/alpha"]);
   });
 
-  it("answers a picker query from session/search and rides the snippet as description", async () => {
+  it("answers a picker query from session/searchStream and rides the snippet as description", async () => {
     const { send, wait } = await harness();
     await send({ type: "sessions", requestId: "search-1", query: "deploy" });
     const event = await wait((event) => event.type === "sessions" && event.requestId === "search-1");
@@ -3164,8 +3230,10 @@ describe("dsh-web provider: 0.2.2 alignment (SPEC-review-2026-11-14)", () => {
     expect(ids).not.toContain("session-archived");
   });
 
-  it("falls back to title matching when the host disables session/search", async () => {
-    const { send, wait } = await harness({ env: { DSH_FAKE_FAIL_ENDPOINTS: "session/search" } });
+  it("falls back to title matching when the host disables session/searchStream", async () => {
+    const { send, wait } = await harness({
+      env: { DSH_FAKE_FAIL_ENDPOINTS: "session/searchStream" },
+    });
     await send({ type: "sessions", requestId: "search-2", query: "migration" });
     const event = await wait((event) => event.type === "sessions" && event.requestId === "search-2");
     expect(event.sessions.map((session: any) => session.title)).toEqual(["Beta migration"]);

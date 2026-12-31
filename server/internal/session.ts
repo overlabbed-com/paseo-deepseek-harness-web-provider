@@ -15,6 +15,7 @@ import type {
   ProviderConfigChanges,
   ProviderError,
   ProviderEvent,
+  ProviderOptionControl,
   ProviderPersistence,
   ProviderPrompt,
   ProviderSessionConfig,
@@ -27,13 +28,17 @@ import {
   PLAN_SETTING_ID,
   modesFromPresets,
   parseModelId,
-  planSetting,
   presetLabelFromHost,
-  presetsFromHost,
+  presetRosterFromHost,
   type CatalogValue,
   type PresetEntry,
 } from "./catalog.js";
 import { encodeContent } from "./prompt.js";
+import {
+  buildPermissionAcknowledgementRequest,
+  permissionNeedsAcknowledgement,
+  type PermissionOption,
+} from "./permission-ack.js";
 import { AssistantStreamFold } from "./assistant-stream.js";
 import { actionCardFrameIssue } from "./frames.js";
 import { appendBoundedTail, followJob, isJobRow, jobRows, type JobRow } from "./jobs.js";
@@ -570,6 +575,8 @@ export class Session {
   }
 
   private presets: PresetEntry[] = [];
+  /** Hidden/legacy preset metadata keyed by the recorded id (DSH 0.4.1 roster). */
+  private unavailablePresets: Readonly<Record<string, PresetEntry>> = {};
   /** True once agentPresets/list succeeded for this open (the filtered roster is known). */
   private presetsAvailable = false;
   private currentPreset: string | undefined;
@@ -594,7 +601,7 @@ export class Session {
   private permissionPreset: string | undefined;
   /** The host's own default preset; Paseo's `null` option reset returns here. */
   private permissionDefaultPreset: string | undefined;
-  private permissionOptions: Array<{ value: string; name: string; description?: string }> = [];
+  private permissionOptions: PermissionOption[] = [];
   /**
    * One-shot prefix for a Flowly-managed session: the flowly skill text plus
    * the session context path, prepended to the session's first message
@@ -618,6 +625,22 @@ export class Session {
     string,
     { permissionId: string; eventId: string }
   >();
+  /**
+   * Provider-owned risk acknowledgements for confirmation-gated permission
+   * presets. Paseo's permission response for one of these never goes to the
+   * DSH host: it resolves the waiting `configure` before any host write.
+   */
+  private readonly pendingAcknowledgements = new Map<
+    string,
+    { preset: string; resolve: (allowed: boolean) => void }
+  >();
+  /**
+   * A clearPendingPermissions prompt arrived while a configure was queued
+   * behind other session work, before it could raise its card. The next
+   * acknowledgement request declines immediately instead of showing a card the
+   * prompt already superseded.
+   */
+  private clearAcknowledgementDeferred = false;
   /**
    * S-04: every optional endpoint's outcome for this session, collected in
    * one place and summarized on one log line. `unprobed` endpoints (only
@@ -991,7 +1014,20 @@ export class Session {
       ...(changes.settings ?? {}),
       ...(changes.providerOptions ?? {}),
     };
-    await this.applySessionSettings(settings);
+    if (Object.hasOwn(settings, PERMISSION_SETTING_ID)) {
+      const before = JSON.stringify([this.permissionOptions, this.permissionDefaultPreset]);
+      // Re-read before validating: a preset can acquire or lose the host's
+      // confirmation flag while this session is open, and a live change must
+      // decide against the catalog the host serves now.
+      await this.loadPermissionCatalog(true);
+      if (
+        this.opened &&
+        before !== JSON.stringify([this.permissionOptions, this.permissionDefaultPreset])
+      ) {
+        this.emitConfig();
+      }
+    }
+    await this.applySessionSettings(settings, "live");
     if (changes.mode !== undefined && changes.mode !== null) {
       if (changes.mode === PLAN_MODE_ID) {
         // Plan is a switch, not a preset: toggling it must not trip the
@@ -1078,15 +1114,80 @@ export class Session {
    * permission preset. `configure` calls this for a live change; `open` calls
    * it once for the options Paseo supplied with the open request. All values
    * are validated before the first host write.
+   *
+   * A live change to a confirmation-gated permission preset raises Paseo's
+   * permission prompt and waits: nothing is written until the user allows it.
+   * Stored create-time options are advisory — a gated value is skipped with a
+   * notice rather than blocking the open on a prompt the user did not request.
    */
-  private async applySessionSettings(settings: Record<string, unknown>): Promise<void> {
+  private async applySessionSettings(
+    settings: Record<string, unknown>,
+    source: "live" | "stored",
+  ): Promise<void> {
     const next = this.normalizeSessionSettings(settings);
+    let permissionAcknowledged = false;
+    let skipPermissionWrite = false;
+    if (next.permissionPreset !== undefined) {
+      const option = this.permissionOptions.find(
+        (candidate) => candidate.value === next.permissionPreset,
+      );
+      if (option !== undefined && permissionNeedsAcknowledgement(option)) {
+        if (next.permissionPreset !== this.permissionPreset) {
+          if (source === "stored") {
+            this.options.emit({
+              type: "session.notice",
+              sessionId: this.options.id,
+              notice: {
+                id: `permission-ack-stored-${option.value}`,
+                severity: "warning",
+                title: "Stored permission preset not applied",
+                description:
+                  `The stored permission preset "${option.name}" requires an explicit risk acknowledgement. ` +
+                  "Select it in Paseo to confirm it.",
+              },
+            });
+            next.permissionPreset = undefined;
+          } else {
+            const allowed = await this.requestPermissionAcknowledgement(option);
+            if (!allowed) {
+              throw new DshError(
+                "Permission preset not changed: the risk acknowledgement was declined.",
+                "PERMISSION_ACKNOWLEDGEMENT_DECLINED",
+              );
+            }
+            permissionAcknowledged = true;
+            // The catalog can change while the user reads the prompt. A
+            // withdrawn preset must not be applied on an old approval.
+            await this.loadPermissionCatalog(true);
+            if (
+              !this.permissionOptions.some(
+                (candidate) => candidate.value === next.permissionPreset,
+              )
+            ) {
+              throw new DshError(
+                `DSH no longer offers the permission preset ${JSON.stringify(next.permissionPreset)}`,
+                "PERMISSION_PRESET_UNAVAILABLE",
+              );
+            }
+          }
+        } else {
+          // Already the effective preset: re-applying it is not a new risk
+          // decision, and no host write is needed on every config echo.
+          permissionAcknowledged = true;
+          skipPermissionWrite = true;
+        }
+      }
+    }
+    // Apply the risk-bearing setting first: if the host refuses it after a
+    // successful acknowledgement, neither Plan nor Agent teams is left changed.
+    if (next.permissionPreset !== undefined && !skipPermissionWrite) {
+      await this.applyPermissionSetting(next.permissionPreset, permissionAcknowledged);
+    }
     if (next.planMode !== undefined && next.planMode !== this.planActive) {
       const active = next.planMode;
       await this.runLine(active ? "/plan" : "/plan off");
       this.planActive = active;
     }
-    await this.applyPermissionSetting(next.permissionPreset);
     if (next.agentTeam !== undefined) {
       // D-23a: the real host method; the `team/mode` event on the follow
       // confirms the selection and re-emits the config echo.
@@ -1116,11 +1217,15 @@ export class Session {
         console.log(`[dsh-web] ignoring stored ${key} option on create: ${asErrorMessage(error)}`);
       }
     }
-    await this.applySessionSettings(accepted);
+    await this.applySessionSettings(accepted, "stored");
   }
 
   async interrupt(): Promise<void> {
     if (this.closed) return;
+    // Paseo resolves its pending permission cards locally on Stop; the
+    // provider's waiting risk acknowledgement must settle too, or the queued
+    // configure would hold the session lane forever.
+    this.cancelPendingAcknowledgements();
     // Capture the turn before awaiting the cancel reply: the host may abort
     // this turn and start the next queued one before the reply is processed.
     // The fallback timer must only ever target the turn captured here.
@@ -1352,6 +1457,7 @@ export class Session {
 
   async close(): Promise<void> {
     if (this.closed) return;
+    this.cancelPendingAcknowledgements();
     this.closed = true;
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
     this.follow?.cancel();
@@ -1367,6 +1473,7 @@ export class Session {
   /** The host process died: every session it owned is unusable. */
   hostFailed(message: string): void {
     if (this.closed) return;
+    this.cancelPendingAcknowledgements();
     this.closed = true;
     if (this.interruptTimer !== undefined) clearTimeout(this.interruptTimer);
     this.projections?.cancel();
@@ -1528,6 +1635,13 @@ export class Session {
       this.failPrompt(prompt.clientMessageId, result.error.message, result.error.code);
       return;
     }
+    const receipt = result.value as { admitted?: unknown } | null | undefined;
+    const admitted =
+      typeof receipt?.admitted === "boolean" ? String(receipt.admitted) : "unreported";
+    console.log(
+      `[dsh-web] prompt accepted session=${this.nativeId.slice(0, 8)} ` +
+        `mode=${steering ? "steer" : "queue"} admitted=${admitted}`,
+    );
     if (appliedPrefix) {
       // The standing instructions rode the prompt the host accepted; clear
       // them only now so a refused first prompt leaves them pending for retry.
@@ -2228,6 +2342,17 @@ export class Session {
     permissionId: string,
     response: ProviderPermissionResponse,
   ): Promise<void> {
+    const acknowledgement = this.pendingAcknowledgements.get(permissionId);
+    if (acknowledgement !== undefined) {
+      this.pendingAcknowledgements.delete(permissionId);
+      this.options.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
+      });
+      acknowledgement.resolve(response.behavior === "allow");
+      return;
+    }
     const approval = this.pendingApprovals.get(permissionId);
     if (approval !== undefined) {
       // DSH's approval/request waterfall resolves to one closed outcome string;
@@ -2593,6 +2718,9 @@ export class Session {
       case "plan/mode":
         this.setPlan(data.active === true, replay);
         return;
+      case "agent-preset/selected":
+        this.acceptPresetSelection(data, replay);
+        return;
       case "model/selection":
         this.acceptModelSelection(data, replay);
         return;
@@ -2653,6 +2781,32 @@ export class Session {
       default:
         return;
     }
+  }
+
+  /**
+   * DSH records the preset a Session runs under on selection and, at the first
+   * turn of an initially unrecorded Session, at composition time. Follow the
+   * event so Paseo's mode names the effective preset even when the host changed
+   * it outside Paseo's own `agentPresets/select` call.
+   */
+  private acceptPresetSelection(data: Record<string, unknown>, replay: boolean): void {
+    const id = typeof data.agentPreset === "string" ? data.agentPreset : "";
+    if (id === "" || id === this.currentPreset) return;
+    this.currentPreset = id;
+    if (replay || !this.opened) return;
+    const cached = this.presetLabelCache.get(id);
+    if (cached !== undefined && this.unavailablePresets[id] === undefined) {
+      if (cached.id !== id && cached.id !== "") this.currentPreset = cached.id;
+      this.emitConfig();
+      return;
+    }
+    if (this.presets.some((preset) => preset.id === id)) {
+      this.emitConfig();
+      return;
+    }
+    void this.resolveRecordedPresetLabel().catch((error: unknown) => {
+      console.log(`[dsh-web] resolving selected preset ${id} failed: ${asErrorMessage(error)}`);
+    });
   }
 
   private projectUserMessage(event: SessionEvent, data: Record<string, unknown>): void {
@@ -3626,6 +3780,10 @@ export class Session {
     state: "completed" | "failed" | "canceled",
     error: ProviderError | undefined,
   ): void {
+    // A failed or canceled turn clears Paseo's pending permission cards
+    // locally. Settle any waiting risk acknowledgement instead of leaving the
+    // configure suspended and the session queue wedged.
+    if (state !== "completed") this.cancelPendingAcknowledgements();
     this.currentTurn = null;
     // D-14: usage emission is projection-driven (the tokenUsage frame for the
     // last settlement already landed); finishTurn writes no figures of its own.
@@ -4031,21 +4189,43 @@ export class Session {
     return result.value;
   }
 
-  private async loadPermissionCatalog(): Promise<void> {
+  private async loadPermissionCatalog(required = false): Promise<void> {
     const result = await this.options.wire.call("permissionPresets/catalog", {});
     this.noteCapability("permissionPresets/catalog", result);
-    if (!result.ok) return;
+    if (!result.ok) {
+      if (required && result.error.code !== "gateway/method-unavailable") {
+        throw new DshError(
+          `DSH could not refresh the permission catalog: ${result.error.message}`,
+          result.error.code,
+        );
+      }
+      return;
+    }
     const value = result.value as { options?: unknown; defaultPreset?: unknown } | null;
-    if (!Array.isArray(value?.options)) return;
-    const options: Array<{ value: string; name: string; description?: string }> = [];
+    if (!Array.isArray(value?.options)) {
+      if (required) {
+        throw new DshError(
+          "DSH returned a malformed permission catalog",
+          "PERMISSION_CATALOG_MALFORMED",
+        );
+      }
+      return;
+    }
+    const options: PermissionOption[] = [];
     for (const entry of value.options) {
       if (typeof entry !== "object" || entry === null) continue;
-      const option = entry as { value?: unknown; name?: unknown; description?: unknown };
+      const option = entry as {
+        value?: unknown;
+        name?: unknown;
+        description?: unknown;
+        requiresConfirmation?: unknown;
+      };
       if (typeof option.value !== "string" || typeof option.name !== "string") continue;
       options.push({
         value: option.value,
         name: option.name,
         ...(typeof option.description === "string" ? { description: option.description } : {}),
+        ...(option.requiresConfirmation === true ? { requiresConfirmation: true as const } : {}),
       });
     }
     this.permissionOptions = options;
@@ -4059,7 +4239,11 @@ export class Session {
     const result = await this.options.wire.call("agentPresets/list", {});
     this.noteCapability("agentPresets/list", result);
     this.presetsAvailable = result.ok;
-    if (result.ok) this.presets = presetsFromHost(result.value);
+    if (result.ok) {
+      const roster = presetRosterFromHost(result.value);
+      this.presets = roster.presets;
+      this.unavailablePresets = roster.unavailable;
+    }
     await this.resolveRecordedPresetLabel();
   }
 
@@ -4072,35 +4256,63 @@ export class Session {
    * endpoint fall back to the recorded id.
    */
   private async resolveRecordedPresetLabel(): Promise<void> {
-    const id = this.currentPreset;
     if (!this.presetsAvailable) return;
-    if (id === undefined || id === "" || id === PLAN_MODE_ID) return;
-    if (this.presets.some((preset) => preset.id === id)) return;
-    if (this.presetLabelCache.has(id) || this.presetLabelInFlight.has(id)) return;
-    if (this.nativeId === "") return;
-    this.presetLabelInFlight.add(id);
-    let entry: PresetEntry;
-    try {
-      const result = await this.options.wire.call("agentPresets/label", { agentId: this.nativeId });
-      this.noteCapability("agentPresets/label", result);
-      if (result.ok) {
-        entry = presetLabelFromHost(id, result.value) ?? { id, label: id, isDefault: false };
-      } else {
-        if (result.error.code !== "gateway/method-unavailable") {
-          console.log(
-            `[dsh-web] agentPresets/label for ${id} refused: ${result.error.message} (${result.error.code})`,
-          );
+    // DSH 0.4.1 returns effective display metadata for hidden/legacy ids in
+    // `agentPresets/list` (its `unavailable` map), and the label endpoint now
+    // names the Session's effective preset. Follow the effective id when it is
+    // offered, so a legacy alias (cordis -> standard) reports the mode DSH
+    // actually runs. Older hosts fall back to the label endpoint or the id.
+    for (let hop = 0; hop < 4; hop++) {
+      const id = this.currentPreset;
+      if (id === undefined || id === "" || id === PLAN_MODE_ID) return;
+      if (this.presets.some((preset) => preset.id === id)) return;
+      const hidden = this.unavailablePresets[id];
+      if (hidden !== undefined) {
+        this.presetLabelCache.set(id, hidden);
+        if (hidden.id !== id && hidden.id !== "") {
+          this.presetLabelCache.set(hidden.id, hidden);
+          this.currentPreset = hidden.id;
+          if (this.opened) this.emitConfig();
+          continue;
         }
-        entry = { id, label: id, isDefault: false };
+        if (this.opened) this.emitConfig();
+        return;
       }
-    } catch (error) {
-      console.log(`[dsh-web] agentPresets/label for ${id} failed: ${asErrorMessage(error)}`);
-      entry = { id, label: id, isDefault: false };
-    } finally {
-      this.presetLabelInFlight.delete(id);
+      if (this.presetLabelCache.has(id) || this.presetLabelInFlight.has(id)) return;
+      if (this.nativeId === "") return;
+      this.presetLabelInFlight.add(id);
+      let entry: PresetEntry;
+      try {
+        const result = await this.options.wire.call("agentPresets/label", { agentId: this.nativeId });
+        this.noteCapability("agentPresets/label", result);
+        if (result.ok) {
+          entry = presetLabelFromHost(id, result.value) ?? { id, label: id, isDefault: false };
+        } else {
+          if (result.error.code !== "gateway/method-unavailable") {
+            console.log(
+              `[dsh-web] agentPresets/label for ${id} refused: ${result.error.message} (${result.error.code})`,
+            );
+          }
+          entry = { id, label: id, isDefault: false };
+        }
+      } catch (error) {
+        console.log(`[dsh-web] agentPresets/label for ${id} failed: ${asErrorMessage(error)}`);
+        entry = { id, label: id, isDefault: false };
+      } finally {
+        this.presetLabelInFlight.delete(id);
+      }
+      this.presetLabelCache.set(id, entry);
+      if (entry.id !== id && entry.id !== "") {
+        this.presetLabelCache.set(entry.id, entry);
+        if (this.currentPreset === id) {
+          this.currentPreset = entry.id;
+          if (this.opened) this.emitConfig();
+        }
+      } else if (this.currentPreset === id && this.opened) {
+        this.emitConfig();
+      }
+      return;
     }
-    this.presetLabelCache.set(id, entry);
-    if (this.currentPreset === id && this.opened) this.emitConfig();
   }
 
   /** The mode entry for a recorded preset missing from the filtered roster. */
@@ -4109,7 +4321,10 @@ export class Session {
     const id = this.currentPreset;
     if (id === undefined || id === "" || id === PLAN_MODE_ID) return undefined;
     if (this.presets.some((preset) => preset.id === id)) return undefined;
-    return this.presetLabelCache.get(id) ?? { id, label: id, isDefault: false };
+    return (
+      this.unavailablePresets[id] ??
+      this.presetLabelCache.get(id) ?? { id, label: id, isDefault: false }
+    );
   }
 
   /**
@@ -4255,15 +4470,25 @@ export class Session {
     );
   }
 
-  private async applyPermissionSetting(value: unknown): Promise<void> {
+  private async applyPermissionSetting(
+    value: unknown,
+    acknowledged = false,
+  ): Promise<void> {
     if (value === undefined) return;
     if (typeof value !== "string") {
       throw new DshError("The permission preset must be a string", "INVALID_SETTING");
     }
-    if (!this.permissionOptions.some((option) => option.value === value)) {
+    const option = this.permissionOptions.find((candidate) => candidate.value === value);
+    if (option === undefined) {
       throw new DshError(
         `DSH has no permission preset ${JSON.stringify(value)}`,
         "INVALID_SETTING",
+      );
+    }
+    if (permissionNeedsAcknowledgement(option) && !acknowledged) {
+      throw new DshError(
+        `DSH requires an explicit risk acknowledgement before "${option.name}" can be applied`,
+        "PERMISSION_ACKNOWLEDGEMENT_REQUIRED",
       );
     }
     // DSH 0.3.0 serves the switch as a Remote call; the slash command was a text
@@ -4285,6 +4510,76 @@ export class Session {
     }
     await this.runLine(`/permission ${value}`);
     this.permissionPreset = value;
+  }
+
+  /**
+   * Ask Paseo's own permission UI for a risk acknowledgement before a gated
+   * preset is applied. The prompt is agent-level (Paseo stores permissions per
+   * agent, not per turn) and its answer bypasses the provider's session queue,
+   * so this can wait inside `configure` without blocking the answer.
+   */
+  private requestPermissionAcknowledgement(option: PermissionOption): Promise<boolean> {
+    if (this.clearAcknowledgementDeferred) {
+      this.clearAcknowledgementDeferred = false;
+      return Promise.resolve(false);
+    }
+    if (this.pendingAcknowledgements.size > 0) {
+      return Promise.reject(
+        new DshError(
+          "Another permission acknowledgement is already pending for this session",
+          "PERMISSION_ACKNOWLEDGEMENT_PENDING",
+        ),
+      );
+    }
+    const id = `dsh-permission-ack-${randomUUID()}`;
+    const request = buildPermissionAcknowledgementRequest(option, id);
+    return new Promise<boolean>((resolve) => {
+      this.pendingAcknowledgements.set(id, { preset: option.value, resolve });
+      try {
+        this.options.emit({
+          type: "session.permission",
+          sessionId: this.options.id,
+          request,
+        });
+      } catch (error) {
+        this.pendingAcknowledgements.delete(id);
+        throw error;
+      }
+    });
+  }
+
+  /**
+   * Drop pending risk acknowledgements without applying anything. Paseo's
+   * `clearPendingPermissions` prompt flag and every close path come through
+   * here, so a late Allow can never change a closed or superseded session.
+   */
+  cancelPendingAcknowledgements(): void {
+    if (this.pendingAcknowledgements.size === 0) return;
+    const pending = [...this.pendingAcknowledgements.entries()];
+    this.pendingAcknowledgements.clear();
+    for (const [permissionId, entry] of pending) {
+      this.options.emit({
+        type: "session.permission_resolved",
+        sessionId: this.options.id,
+        permissionId,
+      });
+      entry.resolve(false);
+    }
+  }
+
+  /**
+   * Paseo sent a prompt carrying clearPendingPermissions while earlier session
+   * work is still queued. Cancel what is pending now and make the next
+   * acknowledgement request decline instead of raising a superseded card.
+   */
+  requestClearPendingPermissions(): void {
+    this.cancelPendingAcknowledgements();
+    this.clearAcknowledgementDeferred = true;
+  }
+
+  /** The queued configure finished without consuming the deferred clear. */
+  clearDeferredAcknowledgement(): void {
+    this.clearAcknowledgementDeferred = false;
   }
 
   private async selectPreset(id: string): Promise<void> {
@@ -4326,6 +4621,53 @@ export class Session {
     // current mode: Paseo's mode picker reads this field, and reporting the
     // underlying preset here made a Plan selection snap straight back.
     const mode = this.planActive ? PLAN_MODE_ID : presetMode;
+    const controls: ProviderOptionControl[] = [
+      {
+        type: "toggle",
+        key: PLAN_SETTING_ID,
+        label: "Plan",
+        description: "Explore and design before implementing",
+        defaultValue: false,
+      },
+      ...(this.teamEnabled === undefined
+        ? []
+        : [
+            {
+              type: "select" as const,
+              key: AGENT_TEAM_SETTING_ID,
+              label: "Agent teams",
+              description:
+                "DSH Agent Teams: shared task board for delegated teammates (higher token cost)",
+              defaultValue: "off",
+              choices: [
+                { value: "off", label: "Off" },
+                { value: "on", label: "On" },
+              ],
+            },
+          ]),
+      ...(this.permissionOptions.length === 0
+        ? []
+        : [
+            {
+              type: "select" as const,
+              key: PERMISSION_SETTING_ID,
+              label: "Permissions",
+              description: "Sandbox and approval policy for this session",
+              ...(this.permissionDefaultPreset === undefined
+                ? {}
+                : { defaultValue: this.permissionDefaultPreset }),
+              choices: this.permissionOptions.map((option) => ({
+                value: option.value,
+                label: option.name,
+                ...(option.description === undefined ? {} : { description: option.description }),
+              })),
+            },
+          ]),
+    ];
+    // Publish only what the host reports as the current selection. The
+    // catalog's defaultPreset is a default, not evidence that a Session with
+    // no permission projection is running it (it could be `custom`).
+    const committedPermission = this.permissionPreset;
     this.options.emit({
       type: "session.config",
       sessionId: this.options.id,
@@ -4336,40 +4678,16 @@ export class Session {
         models: catalog?.models ?? [],
         modes,
         thinkingOptions: catalog?.thinkingOptions ?? [],
-        settings: [
-          planSetting(this.planActive),
+        controls,
+        providerOptions: {
+          [PLAN_SETTING_ID]: this.planActive,
           ...(this.teamEnabled === undefined
-            ? []
-            : [
-                {
-                  type: "select" as const,
-                  id: AGENT_TEAM_SETTING_ID,
-                  label: "Agent teams",
-                  description:
-                    "DSH Agent Teams: shared task board for delegated teammates (higher token cost)",
-                  value: this.teamEnabled ? "on" : "off",
-                  options: [
-                    { label: "Off", value: "off" },
-                    { label: "On", value: "on" },
-                  ],
-                },
-              ]),
-          ...(this.permissionOptions.length === 0
-            ? []
-            : [
-                {
-                  type: "select" as const,
-                  id: PERMISSION_SETTING_ID,
-                  label: "Permissions",
-                  description: "Sandbox and approval policy for this session",
-                  value: this.permissionPreset ?? null,
-                  options: this.permissionOptions.map((option) => ({
-                    label: option.name,
-                    value: option.value,
-                  })),
-                },
-              ]),
-        ],
+            ? {}
+            : { [AGENT_TEAM_SETTING_ID]: this.teamEnabled ? "on" : "off" }),
+          ...(committedPermission === undefined
+            ? {}
+            : { [PERMISSION_SETTING_ID]: committedPermission }),
+        },
       },
     });
   }

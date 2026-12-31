@@ -14,11 +14,14 @@ import {
   managedBundlePath,
   performRuntimeUpdate,
   readPointer,
+  resolveActiveBundle,
   rollbackManagedRuntime,
   runtimeRootFor,
+  runtimeRootForDataDir,
   validateArchiveEntries,
   type RuntimeDependencies,
 } from "./runtime-manager.js";
+import { installStableLauncher, stableLauncherPath } from "./launcher.js";
 
 const roots: string[] = [];
 const servers: Array<() => Promise<void>> = [];
@@ -308,6 +311,66 @@ describe("runtime store and pointer helpers", () => {
     rmSync(join(bundle, "Contents", "Resources", "app.asar"));
     expect(isValidAppBundle(bundle)).toBe(false);
     expect(bundleHasAsar(bundle)).toBe(false);
+  });
+
+  it("uses Paseo's explicit plugin data directory for the active managed runtime", () => {
+    const dir = scratch();
+    const dataDir = join(dir, "explicit", "dsh-web-provider");
+    const root = runtimeRootForDataDir(dataDir);
+    expect(root).toBe(join(dataDir, "runtimes"));
+    expect(runtimeRootForDataDir(join(dir, ".paseo", "plugin-data", "dsh-web-provider"))).toBe(
+      runtimeRootFor(join(dir, ".paseo")),
+    );
+    mkdirSync(root, { recursive: true });
+    createManaged(root, "0.4.0-alpha.1");
+    writeFileSync(join(root, "current"), "0.4.0-alpha.1\n", "utf8");
+    expect(
+      resolveActiveBundle({ env: {} }, join(dir, ".paseo"), "/nonexistent/Desktop.app", dataDir),
+    ).toMatchObject({ kind: "managed", version: "0.4.0-alpha.1" });
+  });
+
+  it("resolves the default update launcher from the explicit data directory", async () => {
+    const base = scratch();
+    const dataDir = join(base, "explicit", "dsh-web-provider");
+    const checkout = join(base, "plugins", "dsh-web-provider", "uuid", "checkout");
+    mkdirSync(join(checkout, "scripts"), { recursive: true });
+    writeFileSync(join(checkout, "scripts", "dsh-web-host.sh"), "#!/bin/sh\n", "utf8");
+    writeFileSync(
+      join(base, "config.json"),
+      JSON.stringify({
+        plugins: { "dsh-web-provider": { source: "directory", path: checkout } },
+      }),
+      "utf8",
+    );
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = base;
+    try {
+      expect(installStableLauncher(base, dataDir)).toBe(stableLauncherPath(base, dataDir));
+      const settingsPath = join(base, "settings.json");
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({ version: "1", updates: { channel: "develop" } }),
+        "utf8",
+      );
+      const launcher = stableLauncherPath(base, dataDir);
+      const result = await performRuntimeUpdate({
+        platform: "darwin",
+        arch: "arm64",
+        home: base,
+        env: {},
+        dataDir,
+        settingsPath,
+        launch: { command: launcher, args: [], env: {}, resolved: true },
+        fetchImpl: async () => {
+          throw new Error("offline");
+        },
+      });
+      expect(result.status).toBe("failed");
+      expect(result.status === "failed" ? result.message : "").toMatch(/^feed:/);
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    }
   });
 
   it("validates current/previous pointers and rejects unsafe version names", () => {

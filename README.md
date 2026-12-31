@@ -11,9 +11,11 @@ with or endorsed by DeepSeek.
 
 ## Requirements
 
-- [Paseo](https://paseo.sh) `>= 0.17.0` (desktop, CLI, or Docker daemon)
+- [Paseo](https://paseo.sh) `>= 0.23.2` (desktop, CLI, or Docker daemon)
 - The DeepSeek Harness CLI (`dsh`) on the daemon machine's PATH, with a DSH
-  home (`~/.dsh`) and at least the `web` profile materialized
+  home (`~/.dsh`) and at least the `web` profile materialized. Tested against
+  DSH 0.4.1-alpha.1; the provider-owned runtime updates through the official
+  release feed.
 
 The provider boots its own `dsh web` host as a daemon subprocess — it does not
 attach to one you started yourself. Run `paseo provider diagnostic dsh-web` to
@@ -75,6 +77,12 @@ Runtime files live under
 `<PASEO_HOME>/plugin-data/dsh-web-provider/runtimes/` (default
 `~/.paseo/plugin-data/dsh-web-provider/runtimes/`, never inside
 `/Applications/DeepSeek Harness.app` or DSH's own runtime cache):
+
+Paseo 0.23.2 supplies this directory to the plugin as its explicit plugin data
+directory; the provider uses that value for the runtime store, usage logs,
+served-commit file and stable launcher. It passes the value to host and
+version-probe launches as `DSH_WEB_PLUGIN_DATA_DIR`; the tracked launcher
+prefers that variable and falls back to the `PASEO_HOME` convention.
 
 - `runtimes/<version>/DeepSeek Harness.app` — one installed version.
 - `runtimes/current` — plain text file naming the active managed version.
@@ -143,9 +151,53 @@ runtime store.
   feedback, file rename, and the terminal wire.
 - **Modes from the host** — DSH agent presets appear as Paseo modes
   (locked after the first turn, as DSH composes them), plus a Plan mode
-  restricted consumers can pin.
+  restricted consumers can pin. DSH 0.4.1's built-in names are used where the
+  host publishes no name (Legacy mode, Chat mode, Agent Mode, Minimal mode),
+  and a recorded legacy alias reports the preset DSH actually runs.
+- **Risk-gated permission presets** — DSH presets that require an explicit
+  risk acknowledgement (DSH 0.4.1 marks `auto`, and its own UI also protects
+  `danger-full-access`) are still selectable. Selecting one raises Paseo's
+  permission card with DSH's warning text; the preset is applied only after
+  Allow. Cancel leaves the current preset unchanged. A stored gated preset
+  from an older session is not applied on open; select it in Paseo to get the
+  prompt.
 - **Images** — native image blocks with DSH's attachment limits enforced
   before send; file attachments staged through the host's upload flow.
+
+## Provider instances
+
+Paseo 0.23.2 lets a provider be configured as more than one named instance.
+Each DSH instance can point at a different DSH home or default profile:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| DSH home | ambient `~/.dsh` | An existing DSH home on the daemon machine. It holds DSH credentials, profiles and sessions; the provider never creates or deletes it. Leave empty to use the daemon's ambient home. |
+| Default profile | `web` | DSH profile booted for new sessions. A per-session `profile` option overrides it. |
+| Outward-row isolation | Auto-detect | `Isolate` disables DSH's outward-facing rows; `Leave profile unchanged` disables isolation. Auto-detect keeps a relay/remote-transport profile working. |
+
+The provider does not manage DSH sign-in: sign in through DSH Desktop for the
+home you point an instance at. When an instance sets a custom DSH home, the
+provider removes the daemon's ambient `DEEPSEEK_API_KEY` from that instance's
+launch so the chosen home's credential store governs it; an environment value
+the user sets explicitly for the instance still wins.
+
+## Permission acknowledgement
+
+DSH's permission catalog marks some presets as requiring a risk
+acknowledgement. The provider turns that into Paseo's agent permission prompt
+(`kind: "mode"`), with explicit allow and cancel actions. The provider waits
+for the answer before calling DSH's `permissionPresets/set`.
+
+- Allowing applies the preset once. DSH's permission catalog is re-read while
+  the prompt is open, so a preset the host withdraws cannot be applied on a
+  stale approval.
+- Cancelling (or clearing pending permissions when a new prompt supersedes
+  them) leaves the current preset in place and reports the change as refused.
+- The warning text for Auto and Full access is DSH 0.4.1's English copy. DSH's
+  interactive reviewer controls and "don't remind me" preference stay in DSH;
+  Paseo has no equivalent and always asks.
+- Paseo's own tool policy and permission hooks still decide whether a request
+  is shown, auto-allowed or auto-denied; the provider does not bypass them.
 
 ## Provider options
 
@@ -156,6 +208,19 @@ Pass via the session config's `providerOptions`:
 | `profile` | `"web"` | Which DSH profile to boot. Any web-shaped profile works (proven live: `rescue`). |
 | `patch` | auto | An extra patch-list overlay for the boot. |
 | `isolate` | `"auto"` | Surface-aware isolation: the provider disables DSH's outward-facing rows unless the profile mounts a relay/remote transport (those rows are the transport there). |
+
+These per-session values override the defaults of the provider instance the
+session belongs to.
+
+## Session controls
+
+Paseo renders the provider's session controls from `session.config.controls`
+and reads their committed values from `providerOptions`: a Plan toggle, an
+Agent teams select, and a Permissions select carrying DSH's preset names and
+descriptions. The provider no longer emits the deprecated `settings` array,
+but still accepts it from older callers. A permission preset that DSH marks
+for risk acknowledgement is routed through the permission prompt described
+above; the setting is not applied until Allow.
 
 ## Troubleshooting
 

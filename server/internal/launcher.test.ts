@@ -134,6 +134,23 @@ describe("launcherCommand", () => {
     expect(command.startsWith(old)).toBe(false);
   });
 
+  it("places the stable stub in Paseo's explicit plugin data directory", () => {
+    const base = scratch();
+    const dataDir = join(base, "explicit-data", "dsh-web-provider");
+    const root = managedCheckout(base, "uuid-explicit");
+    writeConfig(base, root);
+    expect(installStableLauncher(base, dataDir)).toBe(stableLauncherPath(base, dataDir));
+    expect(launcherCommandFor(root, base, dataDir)).toBe(stableLauncherPath(base, dataDir));
+    expect(existsSync(stableLauncherPath(base))).toBe(false);
+  });
+
+  it("resolves the default and explicit plugin data paths to the same stub", () => {
+    const base = scratch();
+    expect(stableLauncherPath(base, join(base, "plugin-data", "dsh-web-provider"))).toBe(
+      stableLauncherPath(base),
+    );
+  });
+
   it("keeps the checkout's own script when the stub cannot be written, and dsh without it", () => {
     const base = scratch();
     // A regular file where the plugin-data directory would be makes mkdir fail.

@@ -1,15 +1,28 @@
 #!/usr/bin/env node
 /**
- * Diff two canonical surface JSONs and classify breaking changes against the
+ * Diff two canonical surface JSONs and classify seam changes against the
  * provider's seams (provider-seams.json).
  *
  *   node diff-surface.mjs prev.json next.json [--seams provider-seams.json] [--out report.md]
  *
  * Prints the verdict JSON to stdout; writes the human markdown report with
- * --out. Breaking = a removed or changed endpoint whose method/event name the
- * provider actually invokes (any seams bucket — but a name only counts if the
- * PREVIOUS surface carried it, so provider-internal error-code strings that
- * merely share the method shape can never be flagged).
+ * --out. Breaking = a removed or structurally changed method/event whose name
+ * the provider actually invokes (any seams bucket — but a name only counts if
+ * the PREVIOUS surface carried it, so provider-internal error-code strings
+ * that merely share the method shape can never be flagged).
+ *
+ * Seam changes are classified leaf by leaf because reflection prose and
+ * additive schema evolution do not change the wire contract:
+ *   - description-only edits and optional additions to a result or parameter
+ *     JSON schema are `compatible`, never `breaking`;
+ *   - a result.jsonSchema that goes non-empty → empty while result.typeSymbol
+ *     is unchanged is a `reflectionGaps` entry: the type identity is the same,
+ *     the extractor lost the structural reflection. (The reverse recovery is
+ *     `compatible`, category `reflection-restored`.)
+ *   - removals, changed parameter/result types, required-list changes and any
+ *     other structural edit remain `breaking`.
+ * These three classifications cover provider seams only; non-seam endpoint
+ * and event changes stay in the raw endpoints/events inventory.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 
@@ -36,6 +49,119 @@ export function deepDiff(a, b, at = '') {
   return changes;
 }
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isEmptySchema = (schema) =>
+  schema == null || (isPlainObject(schema) && Object.keys(schema).length === 0);
+
+/**
+ * A JSON-Schema keyword (`description`, `required`) ends a path as
+ * `.description` / `.required`, unless that segment is an entry of a
+ * `properties` map — a property literally named "description" or "required"
+ * must not be mistaken for the keyword.
+ */
+function keywordPath(path, keyword) {
+  const suffix = `.${keyword}`;
+  const tail = path.replace(/\[\d+\]$/, '');
+  if (tail !== keyword && !tail.endsWith(suffix)) return false;
+  const parent = tail === keyword ? '' : tail.slice(0, -suffix.length);
+  return parent !== 'properties' && !parent.endsWith('.properties');
+}
+
+const isDescriptionPath = (path) => keywordPath(path, 'description');
+const isRequiredPath = (path) => keywordPath(path, 'required');
+
+const isResultSchemaPath = (path) =>
+  path === 'result.jsonSchema' || path.startsWith('result.jsonSchema.') || path.startsWith('result.jsonSchema[');
+
+const isSchemaPath = (path) =>
+  isResultSchemaPath(path) || (path.startsWith('parameters[') && path.includes('.jsonSchema'));
+
+/** Resolve a diff path (`a.b[0].c`) inside a surface object. */
+function valueAt(root, path) {
+  let current = root;
+  for (const match of path.matchAll(/([^.[\]]+)|\[(\d+)\]/g)) {
+    if (current == null) return undefined;
+    current = match[1] !== undefined ? current[match[1]] : current[Number(match[2])];
+  }
+  return current;
+}
+
+/**
+ * An added leaf is a compatible optional addition when it introduces one
+ * property into a `properties` map under a result or parameter JSON schema
+ * and the enclosing schema's `required` list does not name that property.
+ * Anything else — a required addition, a new top-level parameter (Typert's
+ * canonical shape has no optional-argument marker), a new oneOf branch — stays
+ * breaking.
+ */
+function optionalAdditionCategory(nextObj, change) {
+  if (change.before !== undefined || change.after === undefined) return null;
+  const match = change.path.match(/^(.*)\.properties\.([^.[\]]+)$/);
+  if (!match) return null;
+  const [, parentPath, property] = match;
+  if (!isSchemaPath(parentPath)) return null;
+  const parent = valueAt(nextObj, parentPath);
+  if (Array.isArray(parent?.required) && parent.required.includes(property)) return null;
+  return parentPath.startsWith('result.jsonSchema')
+    ? 'optional-result-property'
+    : 'optional-parameter-property';
+}
+
+/**
+ * Partition one changed seam object's leaf changes into breaking and
+ * compatible edits, and detect a reflection gap or recovery on methods.
+ * @returns {{breaking: any[], compatible: Array<{path: string, category: string}>, reflectionGap: boolean, typeSymbol: string|null, reflectionPaths: string[]}}
+ */
+function classifySeamChange(prevObj, nextObj, isMethod) {
+  const changes = deepDiff(prevObj, nextObj);
+  const breaking = [];
+  const compatible = [];
+  const reflectionPaths = [];
+  let reflectionGap = false;
+  let reflectionRestored = false;
+  let typeSymbol = null;
+  if (isMethod) {
+    const prevResult = prevObj.result ?? {};
+    const nextResult = nextObj.result ?? {};
+    const sameType =
+      typeof prevResult.typeSymbol === 'string' &&
+      prevResult.typeSymbol.length > 0 &&
+      prevResult.typeSymbol === nextResult.typeSymbol;
+    if (sameType && !isEmptySchema(prevResult.jsonSchema) && isEmptySchema(nextResult.jsonSchema)) {
+      reflectionGap = true;
+      typeSymbol = prevResult.typeSymbol;
+    } else if (sameType && isEmptySchema(prevResult.jsonSchema) && !isEmptySchema(nextResult.jsonSchema)) {
+      reflectionRestored = true;
+    }
+  }
+  for (const change of changes) {
+    if (reflectionGap && isResultSchemaPath(change.path)) {
+      reflectionPaths.push(change.path);
+      continue;
+    }
+    if (reflectionRestored && isResultSchemaPath(change.path)) {
+      compatible.push({ path: change.path, category: 'reflection-restored' });
+      continue;
+    }
+    if (isDescriptionPath(change.path)) {
+      compatible.push({ path: change.path, category: 'description' });
+      continue;
+    }
+    if (isRequiredPath(change.path)) {
+      breaking.push(change);
+      continue;
+    }
+    const category = optionalAdditionCategory(nextObj, change);
+    if (category) {
+      compatible.push({ path: change.path, category });
+      continue;
+    }
+    breaking.push(change);
+  }
+  return { breaking, compatible, reflectionGap, typeSymbol, reflectionPaths };
+}
+
 /** @param {any} prev @param {any} next @param {any} [seams] @returns {Record<string, any>} */
 export function diffSurfaces(prev, next, seams = {}) {
   const verdict = {
@@ -45,6 +171,8 @@ export function diffSurfaces(prev, next, seams = {}) {
     endpoints: { added: [], removed: [], changed: [] },
     events: { added: [], removed: [], changed: [] },
     breaking: [],
+    reflectionGaps: [],
+    compatible: [],
   };
   const prevPkgs = prev.packages ?? {};
   const nextPkgs = next.packages ?? {};
@@ -86,8 +214,8 @@ export function diffSurfaces(prev, next, seams = {}) {
     collect('events', pkg, prevEvents, nextEvents);
   }
 
-  // Breaking classification: any seam name (methods, events, references) that
-  // the previous surface carried and that is now removed or changed.
+  // Seam classification: any seam name (methods, events, references) that the
+  // previous surface carried and that is now removed or changed.
   const seamNames = new Set([
     ...Object.keys(seams.methods ?? {}),
     ...Object.keys(seams.events ?? {}),
@@ -110,17 +238,45 @@ export function diffSurfaces(prev, next, seams = {}) {
       continue;
     }
     for (const { pkg, kind } of before) {
-      let changes = [];
-      if (kind === 'method') {
-        const nextMethod = nextPkgs[pkg]?.methods?.[name];
-        const prevMethod = prevPkgs[pkg]?.methods?.[name];
-        if (nextMethod && prevMethod) changes = deepDiff(prevMethod, nextMethod);
-      } else {
-        const nextEvent = (nextPkgs[pkg]?.events ?? []).find((e) => e.name === name);
-        const prevEvent = (prevPkgs[pkg]?.events ?? []).find((e) => e.name === name);
-        if (nextEvent && prevEvent) changes = deepDiff(prevEvent, nextEvent);
+      const prevObj =
+        kind === 'method'
+          ? prevPkgs[pkg]?.methods?.[name]
+          : (prevPkgs[pkg]?.events ?? []).find((e) => e.name === name);
+      let nextPkg = pkg;
+      let nextObj =
+        kind === 'method'
+          ? nextPkgs[pkg]?.methods?.[name]
+          : (nextPkgs[pkg]?.events ?? []).find((e) => e.name === name);
+      if (prevObj && !nextObj) {
+        // The seam name may have moved to another package (e.g. a package
+        // split): compare against the same-named entry so a shape change is
+        // not silently missed. A move with an identical shape is not breaking.
+        const moved = after.filter((a) => a.kind === kind);
+        if (moved.length === 1) {
+          nextPkg = moved[0].pkg;
+          nextObj =
+            kind === 'method'
+              ? nextPkgs[nextPkg]?.methods?.[name]
+              : (nextPkgs[nextPkg]?.events ?? []).find((e) => e.name === name);
+        }
       }
-      if (changes.length > 0) verdict.breaking.push({ name, kind: 'changed', packages: [pkg], changes });
+      if (!prevObj || !nextObj) continue;
+      const classified = classifySeamChange(prevObj, nextObj, kind === 'method');
+      if (classified.breaking.length > 0) {
+        verdict.breaking.push({ name, kind: 'changed', packages: [nextPkg], changes: classified.breaking });
+      }
+      if (classified.compatible.length > 0) {
+        verdict.compatible.push({ name, kind, packages: [nextPkg], changes: classified.compatible });
+      }
+      if (classified.reflectionGap) {
+        verdict.reflectionGaps.push({
+          name,
+          kind: 'method',
+          packages: [nextPkg],
+          typeSymbol: classified.typeSymbol,
+          paths: classified.reflectionPaths,
+        });
+      }
     }
   }
   return verdict;
@@ -130,15 +286,32 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 /** @param {Record<string, any>} verdict @param {Record<string, any>} [extra] @returns {string} */
 export function reportMarkdown(verdict, extra = {}) {
+  const reflectionGaps = verdict.reflectionGaps ?? [];
+  const compatible = verdict.compatible ?? [];
+  const compatibleChanges = compatible.reduce((n, entry) => n + entry.changes.length, 0);
   const lines = [];
   lines.push(`# DSH surface diff — ${verdict.base} → ${verdict.target}`);
-    lines.push('');
+  lines.push('');
   lines.push(
     `Endpoints: +${verdict.endpoints.added.length} / −${verdict.endpoints.removed.length} / ~${verdict.endpoints.changed.length}` +
     ` · Events: +${verdict.events.added.length} / −${verdict.events.removed.length} / ~${verdict.events.changed.length}` +
     ` · Packages: +${verdict.packages.added.length} / −${verdict.packages.removed.length}` +
-    ` · **Breaking (provider seams): ${verdict.breaking.length}**`,
+    ` · **Breaking (provider seams): ${verdict.breaking.length}**` +
+    ` · Reflection gaps: ${reflectionGaps.length}` +
+    ` · Compatible seam changes: ${compatibleChanges}${compatible.length > 0 ? ` (${plural(compatible.length, 'seam')})` : ''}`,
   );
+  lines.push('');
+  if (verdict.breaking.length === 0) {
+    const separately = [];
+    if (reflectionGaps.length > 0) separately.push(plural(reflectionGaps.length, 'reflection gap'));
+    if (compatibleChanges > 0) separately.push(plural(compatibleChanges, 'compatible seam change'));
+    lines.push(
+      '**No structural break in a provider seam.**' +
+      (separately.length > 0 ? ` Reported separately below: ${separately.join(' and ')}.` : ''),
+    );
+  } else {
+    lines.push(`**Structural break in ${plural(verdict.breaking.length, 'provider seam')}.**`);
+  }
   if (extra.notes?.length) {
     lines.push('', '## Notes', '');
     for (const n of extra.notes) lines.push(`- ${n}`);
@@ -191,6 +364,26 @@ export function reportMarkdown(verdict, extra = {}) {
         `${b.kind} in ${b.packages.join(', ')}${b.changes ? ' — ' + b.changes.map((c) => `\`${c.path}\``).join(', ') : ''}`,
       ]),
       'seam',
+    ),
+  );
+  lines.push('', '## Reflection gaps (provider seams, not breaking)', '');
+  lines.push(
+    ...table(
+      reflectionGaps.map((gap) => [
+        `${gap.packages.join(', ')} \`${gap.name}\``,
+        `result.jsonSchema emptied while result.typeSymbol stayed \`${gap.typeSymbol}\` — lost paths: ${gap.paths.map((p) => `\`${p}\``).join(', ')}`,
+      ]),
+      'endpoint',
+    ),
+  );
+  lines.push('', '## Compatible seam changes (not breaking)', '');
+  lines.push(
+    ...table(
+      compatible.map((entry) => [
+        `${entry.packages.join(', ')} \`${entry.name}\``,
+        entry.changes.map((change) => `${change.category}: \`${change.path}\``).join('<br>'),
+      ]),
+      'endpoint',
     ),
   );
   return lines.join('\n') + '\n';

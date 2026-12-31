@@ -311,6 +311,117 @@ describe("DSH 0.4.0-alpha.1: recorded preset label fallback", () => {
   });
 });
 
+describe("DSH 0.4.1: effective preset identity", () => {
+  it("resolves a legacy alias through the roster's unavailable map without a label call", async () => {
+    const wire = new ScriptedWire();
+    wire.handle("session/create", () => ({
+      ok: true,
+      value: { sessionId: "session-scripted", agentPreset: "cordis" },
+    }));
+    wire.handle("agentPresets/list", () => ({
+      ok: true,
+      value: {
+        presets: [{ id: "standard", isDefault: true }],
+        unavailable: {
+          cordis: { id: "standard", name: "Legacy mode", description: "Standard composition" },
+        },
+        legacyIds: ["cordis"],
+        legacyEnabled: false,
+      },
+    }));
+    const { session, events } = makeSession(wire);
+    await openWithSnapshot(wire, session);
+    expect(wire.callCount("agentPresets/label")).toBe(0);
+    const config = lastConfig(events);
+    expect(config.mode).toBe("standard");
+    expect(config.modes).toContainEqual({ id: "standard", label: "Legacy mode" });
+    expect(config.modes.some((mode: { id: string }) => mode.id === "cordis")).toBe(false);
+  });
+
+  it("prefers the effective id returned by agentPresets/label", async () => {
+    const wire = new ScriptedWire();
+    wire.handle("session/create", () => ({
+      ok: true,
+      value: { sessionId: "session-scripted", agentPreset: "legacy-alias" },
+    }));
+    wire.handle("agentPresets/list", () => ({
+      ok: true,
+      value: { presets: [{ id: "standard", isDefault: true }, { id: "minimal" }] },
+    }));
+    wire.handle("agentPresets/label", () => ({
+      ok: true,
+      value: { id: "minimal", name: "Minimal", description: "Effective preset" },
+    }));
+    const { session, events } = makeSession(wire);
+    await openWithSnapshot(wire, session);
+    expect(wire.callCount("agentPresets/label")).toBe(1);
+    const config = lastConfig(events);
+    expect(config.mode).toBe("minimal");
+    expect(config.modes).toContainEqual({ id: "minimal", label: "Minimal mode" });
+  });
+
+  it("follows an agent-preset/selected event on the live follow stream", async () => {
+    const wire = new ScriptedWire();
+    wire.handle("agentPresets/list", () => ({
+      ok: true,
+      value: { presets: [{ id: "standard", isDefault: true }, { id: "minimal" }] },
+    }));
+    const { session, events } = makeSession(wire);
+    await openWithSnapshot(wire, session);
+    expect(lastConfig(events).mode).toBe("standard");
+    wire.stream("session/follow", 0).sink.item({
+      type: "event",
+      event: {
+        type: "agent-preset/selected",
+        seq: 1,
+        time: Date.now(),
+        data: { agentPreset: "minimal" },
+      },
+    });
+    expect(lastConfig(events).mode).toBe("minimal");
+  });
+
+  it("emits config when an event returns to a cached non-roster preset", async () => {
+    const wire = new ScriptedWire();
+    wire.handle("agentPresets/list", () => ({
+      ok: true,
+      value: { presets: [{ id: "standard", isDefault: true }, { id: "minimal" }] },
+    }));
+    wire.handle("session/create", () => ({
+      ok: true,
+      value: { sessionId: "session-scripted", agentPreset: "hidden-role" },
+    }));
+    wire.handle("agentPresets/label", () => ({
+      ok: true,
+      value: { id: "hidden-role", name: "Hidden Role" },
+    }));
+    const { session, events } = makeSession(wire);
+    await openWithSnapshot(wire, session);
+    expect(lastConfig(events).mode).toBe("hidden-role");
+    const follow = wire.stream("session/follow", 0);
+    follow.sink.item({
+      type: "event",
+      event: {
+        type: "agent-preset/selected",
+        seq: 1,
+        time: Date.now(),
+        data: { agentPreset: "standard" },
+      },
+    });
+    expect(lastConfig(events).mode).toBe("standard");
+    follow.sink.item({
+      type: "event",
+      event: {
+        type: "agent-preset/selected",
+        seq: 2,
+        time: Date.now(),
+        data: { agentPreset: "hidden-role" },
+      },
+    });
+    expect(lastConfig(events).mode).toBe("hidden-role");
+  });
+});
+
 describe("DSH provider child lifecycle snapshots and reconnects", () => {
   const childIdentity = { mode: "continuable", label: "Task", seq: 1 };
 

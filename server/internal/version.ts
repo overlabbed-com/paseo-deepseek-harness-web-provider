@@ -7,10 +7,30 @@ import { mkdir, writeFile } from "node:fs/promises";
 type Run = (command: string, args: string[]) => string;
 
 /** This plugin's id in paseo-plugin.json / the daemon config. */
-const PLUGIN_ID = "dsh-web-provider";
+export const PLUGIN_ID = "dsh-web-provider";
+
+/**
+ * Provider-private launch variable: the daemon's explicit plugin data
+ * directory, which the tracked launcher prefers over the PASEO_HOME
+ * convention when selecting the managed runtime store.
+ */
+export const PLUGIN_DATA_DIR_ENV = "DSH_WEB_PLUGIN_DATA_DIR";
 
 export function paseoHome(): string {
   return process.env.PASEO_HOME ?? join(homedir(), ".paseo");
+}
+
+/** The plugin's writable data directory under the daemon's PASEO_HOME. */
+export function defaultPluginDataDir(base = paseoHome()): string {
+  return join(base, "plugin-data", PLUGIN_ID);
+}
+
+/** Add the provider-private data directory to a host launch environment. */
+export function withPluginDataDir(
+  env: Readonly<Record<string, string>>,
+  dataDir: string | undefined,
+): Record<string, string> {
+  return dataDir === undefined ? { ...env } : { ...env, [PLUGIN_DATA_DIR_ENV]: dataDir };
 }
 
 /**
@@ -67,25 +87,29 @@ export function providerCode(dir: string, run: Run = defaultRun): string {
  * overwritten one-line file under `<PASEO_HOME>/plugin-data/<id>/`, which no
  * log pipeline can swallow.
  */
-export function logProviderCode(): void {
+export function logProviderCode(dataDir?: string): void {
   try {
     const dir = pluginDirectory();
     const code = dir ? providerCode(dir) : "unknown";
     const line = `[dsh-web] provider code: ${code}${dir ? ` at ${dir}` : ""}`;
     console.log(line);
     const base = paseoHome();
-    void writeServedCommitFile(line, base).catch(() => undefined);
+    void writeServedCommitFile(line, base, dataDir).catch(() => undefined);
   } catch {
     // Nothing to say about the code's origin; skip the line.
   }
 }
 
-/** Overwrites the one-line identity file under `<base>/plugin-data/<id>/`. */
+/**
+ * Overwrites the one-line identity file. `dataDir` is Paseo's explicit plugin
+ * data directory; when absent, keep the `<base>/plugin-data/<id>` convention.
+ */
 export async function writeServedCommitFile(
   line: string,
   base = paseoHome(),
+  dataDir?: string,
 ): Promise<void> {
-  const file = join(base, "plugin-data", PLUGIN_ID, "served-commit.txt");
+  const file = join(dataDir ?? join(base, "plugin-data", PLUGIN_ID), "served-commit.txt");
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, `${line}\n`);
 }
