@@ -261,6 +261,21 @@ npm run test:live      # real dsh web host; set DSH_WEB_LIVE_HOME for a credenti
 The provider identifier is `dsh-web`; the plugin identifier is
 `dsh-web-provider`.
 
+## Automated maintenance
+
+This repository accepts maintenance pull requests from the cluster's OpenHands
+software factory. The factory picks up labeled issues and works on a
+`factory/issue-<number>` branch. Each ready pull request must carry an OpenSpec
+change and pass the `test`, `mutation`, `openspec` and `factory-methodology`
+checks. The `openhands-review` label tracks review, and a watchdog merges the
+pull request only when the checks pass on the exact head commit.
+
+Factory agents and human contributors follow [AGENTS.md](AGENTS.md) for the
+OpenSpec workflow, the allowed commands and the rules for a factory run. The
+factory never reloads the Paseo plugin, updates the DSH runtime or deploys to
+the Studio host. Those production steps stay with the operator, and a change
+that needs one stays unarchived with the operator step recorded in `tasks.md`.
+
 ## Scope
 
 This provider drives a local DSH host. The host creates and stores sessions;
