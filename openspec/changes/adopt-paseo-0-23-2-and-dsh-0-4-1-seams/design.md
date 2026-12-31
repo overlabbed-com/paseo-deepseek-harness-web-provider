@@ -121,23 +121,30 @@ See `proposal.md` for motivation. The design rests on this measured state:
     `session.permission` with `kind: "mode"`, a unique
     `dsh-permission-ack-<uuid>` id, `metadata.permissionPreset`, and an `allow`
     action plus a `cancel` deny action.
+  - The configure request settles as soon as the card is raised, without a
+    write, and the config it reports keeps the current preset. Paseo holds its
+    per-agent lifecycle lock until `configure` returns, so settling first frees
+    that lock for a message send or an agent close that arrives while the card
+    is open.
   - The answer arrives on `session.permission`, which Paseo's dispatch path
-    handles as control work rather than queueing behind the configure request.
-    Allow re-reads the catalog and calls `permissionPresets/set` only if the
-    preset is still offered; a withdrawn preset fails with
-    `PERMISSION_PRESET_UNAVAILABLE` and no write.
-  - Decline or cancel fails the configure with
-    `PERMISSION_ACKNOWLEDGEMENT_DECLINED` and no write. A second gated change
+    handles as control work. Allow re-reads the catalog and calls
+    `permissionPresets/set` only if the preset is still offered, then publishes
+    `session.config`; Paseo applies that option change to the agent. A
+    withdrawn preset leaves the current preset in place and posts a warning
+    `session.notice`.
+  - Decline or cancel resolves the card with no write. A second gated change
     while one acknowledgement is pending fails with
     `PERMISSION_ACKNOWLEDGEMENT_PENDING`; selecting the preset already in
-    effect raises no prompt.
+    effect raises no prompt and writes nothing.
   - A stored create-time gated option is advisory: open skips it with a
     warning `session.notice` and no prompt. The user selects the preset in
     Paseo to receive the prompt.
-  - `clearPendingPermissions` on a prompt, session close and host failure all
-    cancel pending acknowledgements, emit `session.permission_resolved`, settle
-    the waiting configure as declined, and leave the current preset unchanged.
-    A late Allow after cancellation cannot apply.
+  - `clearPendingPermissions` on a prompt, an interrupt, a failed or canceled
+    turn, session close and host failure all cancel pending acknowledgements,
+    emit `session.permission_resolved`, and leave the current preset unchanged.
+    A late Allow after cancellation cannot apply. A `clearPendingPermissions`
+    prompt that arrives while a gated configure is still queued fails that
+    configure declined without raising a card.
 - **Rejected alternatives:**
   - A new Paseo plugin to intercept the settings picker: no interception slot
     exists, it would need a Paseo source change, and it adds a second plugin for
@@ -152,10 +159,18 @@ See `proposal.md` for motivation. The design rests on this measured state:
     loses a supported DSH capability instead of matching DSH's safety bar.
   - Blocking `session.open` on a prompt for a stored gated option: the user did
     not request a change on open; a notice with an explicit select is better.
-- **Fallback gate:** the idle permission-prompt checkpoint is a go/no-go step
-  in rollout. If Paseo does not render or answer an idle session's prompt, or
-  the waiting configure does not settle, stop and bring back a Paseo-plugin
-  fallback design rather than shipping a partial gate.
+  - Waiting inside `configure` for the answer (the first implementation): live
+    2026-12-31 verification on Paseo 0.23.2 showed a message send or agent
+    delete queues behind Paseo's lifecycle lock while configure waits, so the
+    provider never receives `clearPendingPermissions` or `session.close` until
+    the card is answered or the client times out. Settling configure first
+    avoids that stall at the cost of reporting the config change before the
+    preset applies.
+- **Fallback gate:** the idle permission-prompt checkpoint remains a go/no-go
+  step. If Paseo does not render or answer an idle session's prompt, stop and
+  bring back a Paseo-plugin fallback design rather than shipping a partial
+  gate. The chosen decoupled path settles configure before the answer so send
+  and close stay unblocked while the card is open.
 
 ### 2. Port DSH 0.4.1 warning copy statically
 
@@ -332,16 +347,18 @@ See `proposal.md` for motivation. The design rests on this measured state:
 
 ## Risks / Trade-offs
 
-- **Idle prompt delivery** — the provider waits inside `configure` for a Paseo
-  permission answer. If Paseo does not render or answer the card for an idle
-  session, configure hangs and the gate fails. Live verification on Paseo
-  0.23.2 showed the card renders and answers, but a message send or agent
-  delete queues behind Paseo's agent lifecycle lock and never reaches the
-  provider as `clearPendingPermissions` or `session.close`; both wait until the
-  card is answered or the client gives up. No preset write occurs. Mitigation:
-  answer or cancel the card before other actions until a fallback gate or a
-  decoupled acknowledgement path lands; the change stays unarchived until that
-  decision.
+- **Idle prompt delivery** — Paseo runs a gated `session.configure` through its
+  agent lifecycle lock. The first implementation waited inside configure for
+  the answer; live 2026-12-31 verification on Paseo 0.23.2 showed a message
+  send or agent delete then queued behind the open card and waited until the
+  answer or a 60-second client timeout, while no preset write occurred. The
+  chosen design settles configure before the answer, so the lock is free while
+  the card is open; the allowed write runs after the answer and publishes
+  `session.config`. Cost: the option change reports success before the preset
+  applies and Paseo shows the new value only after Allow. A withdrawn preset
+  posts a warning notice. Mitigation: repeat the live checkpoint after the
+  plugin reload, covering Allow, Deny, a message send and an agent close with
+  the card open.
 - **Warning copy drift** — DSH may change its English wording. Mitigation:
   tests pin the copy, adapt it to preset selection, and cover other flagged
   presets with a generic risk sentence; refresh the port when DSH wording
@@ -397,10 +414,10 @@ See `proposal.md` for motivation. The design rests on this measured state:
    `1205c89` (with the installed `4048bb7` warm-race fix) and the provider is
    available.
 3. Run the idle permission-prompt checkpoint: select Auto and Full access on an
-   idle session, answer Allow and Cancel, clear pending permissions, close a
-   pending prompt, and open a session carrying a stored gated option. Stop and
-   bring back a Paseo-plugin fallback design if the card does not appear or
-   answer for an idle session.
+   idle session, answer Allow and Cancel, clear pending permissions, send a
+   message and close an agent while a card is open, and open a session carrying
+   a stored gated option. Stop and bring back a Paseo-plugin fallback design if
+   the card does not appear or answer for an idle session.
 4. Update the provider-managed runtime from 0.4.0-alpha.2 to 0.4.1-alpha.1
    through the existing Installation Update path; verify artifact size and
    sha512, `current`/`previous` pointers, unchanged running host PIDs, and

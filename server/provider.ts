@@ -1458,9 +1458,9 @@ function createConnection(
       if (!input.type.startsWith("schedule.") && !input.type.startsWith("terminal.")) {
         requireProviderCapabilities(negotiated, input);
       }
-      // A steering prompt can supersede pending approvals. Cancel a waiting
-      // permission-preset acknowledgement before queueing, so the configure
-      // request it holds can settle and the prompt can run.
+      // A steering prompt can supersede pending approvals. Cancel any open
+      // permission-preset acknowledgement before queueing, so a superseded card
+      // cannot apply later and the prompt can run.
       if (
         input.type === "session.prompt" &&
         input.prompt.clearPendingPermissions === true
