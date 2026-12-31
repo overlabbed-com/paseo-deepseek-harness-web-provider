@@ -944,7 +944,11 @@ describe("dsh-web provider", () => {
     if (failed.type !== "request.failed") throw new Error("failed missing");
     expect(failed.error.code).toBe("UNSUPPORTED_SETTING");
     expect(failed.error.message).toContain('"nope"');
-    expect((await recordedRequests(cwd)).slice(before).length).toBe(0);
+    // session.open starts the job seed without awaiting it, so its read-only
+    // job/list call can land after the baseline and must not be mistaken for a
+    // configure write.
+    const rows = (await recordedRequests(cwd)).slice(before);
+    expect(rows.filter((row) => row["method"] !== "job/list")).toEqual([]);
   });
 
   it("validates every setting before any host write", async () => {
