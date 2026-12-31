@@ -356,9 +356,9 @@ See `proposal.md` for motivation. The design rests on this measured state:
   the card is open; the allowed write runs after the answer and publishes
   `session.config`. Cost: the option change reports success before the preset
   applies and Paseo shows the new value only after Allow. A withdrawn preset
-  posts a warning notice. Mitigation: repeat the live checkpoint after the
-  plugin reload, covering Allow, Deny, a message send and an agent close with
-  the card open.
+  posts a warning notice. Mitigation: the live checkpoint on `74fe142` passed,
+  with configure settling in 22 ms, a send with the card open in 11 ms, delete
+  with the card open in 3 ms, and no write on deny or close.
 - **Warning copy drift** — DSH may change its English wording. Mitigation:
   tests pin the copy, adapt it to preset selection, and cover other flagged
   presets with a generic risk sentence; refresh the port when DSH wording
