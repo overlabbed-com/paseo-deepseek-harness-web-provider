@@ -34,6 +34,18 @@ async function recordedRequests(home: string): Promise<Record<string, unknown>[]
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
+async function permissionSets(home: string): Promise<Record<string, unknown>[]> {
+  return (await recordedRequests(home)).filter((row) => row["method"] === "permissionPresets/set");
+}
+
+function lastConfig(events: readonly TestEvent[]): TestEvent | undefined {
+  return events.findLast((event) => event.type === "session.config");
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function waitForEvent(
   events: readonly TestEvent[],
   predicate: (event: TestEvent) => boolean,
@@ -55,6 +67,15 @@ function waitForEvent(
     };
     tick();
   });
+}
+
+function waitForPreset(events: readonly TestEvent[], preset: string): Promise<TestEvent> {
+  return waitForEvent(
+    events,
+    (event) =>
+      event.type === "session.config" &&
+      event.config.providerOptions.permission_preset === preset,
+  );
 }
 
 async function openGateSession(
@@ -103,13 +124,13 @@ async function captureRejection(promise: Promise<void>): Promise<unknown> {
 }
 
 describe("gated permission presets", () => {
-  it("raises an idle, mode-shaped acknowledgement and applies only after Allow", async () => {
+  it("settles configure, raises an idle mode-shaped card, and applies only after Allow", async () => {
     const { session, events, cwd } = await openGateSession();
-    const before = (await recordedRequests(cwd)).filter(
-      (row) => row["method"] === "permissionPresets/set",
-    ).length;
+    const before = (await permissionSets(cwd)).length;
 
-    const configuring = session.configure({
+    // The configure request returns while the card is still open, so Paseo's
+    // agent lifecycle lock is free for a send or close behind it.
+    await session.configure({
       providerOptions: { permission_preset: "danger-full-access" },
     });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
@@ -122,22 +143,16 @@ describe("gated permission presets", () => {
       ]),
     );
 
-    // Nothing reached DSH while the prompt was open.
-    expect(
-      (await recordedRequests(cwd)).filter((row) => row["method"] === "permissionPresets/set")
-        .length,
-    ).toBe(before);
+    // Nothing reached DSH while the prompt was open, and the config reports
+    // the effective preset rather than the requested one.
+    expect((await permissionSets(cwd)).length).toBe(before);
+    expect(lastConfig(events)?.config.providerOptions.permission_preset).toBe("workspace-write");
 
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    await configuring;
+    const config = await waitForPreset(events, "danger-full-access");
 
-    const rows = await recordedRequests(cwd);
-    expect(
-      rows.filter((row) => row["method"] === "permissionPresets/set").length,
-    ).toBe(before + 1);
-    expect(
-      rows.filter((row) => row["method"] === "permissionPresets/set"),
-    ).toMatchObject([{ preset: "danger-full-access" }]);
+    expect(config.config.providerOptions.permission_preset).toBe("danger-full-access");
+    expect(await permissionSets(cwd)).toMatchObject([{ preset: "danger-full-access" }]);
     expect(
       events.some(
         (event) =>
@@ -145,45 +160,73 @@ describe("gated permission presets", () => {
           event.permissionId === request.request.id,
       ),
     ).toBe(true);
-    const config = events.findLast((event) => event.type === "session.config");
-    expect(config?.config.providerOptions.permission_preset).toBe("danger-full-access");
   });
 
   it("leaves the current preset in place when the acknowledgement is declined", async () => {
     const { session, events, cwd } = await openGateSession();
-    const configuring = captureRejection(
-      session.configure({ providerOptions: { permission_preset: "danger-full-access" } }),
-    );
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
     await session.answerPermission(request.request.id, {
       behavior: "deny",
       message: "not now",
     });
-    const failure = await configuring;
-    expect(failure).toMatchObject({ code: "PERMISSION_ACKNOWLEDGEMENT_DECLINED" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === request.request.id,
+    );
+    await delay(80);
+    expect(await permissionSets(cwd)).toEqual([]);
+    expect(lastConfig(events)?.config.providerOptions.permission_preset).toBe("workspace-write");
     expect(
-      (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
+      events.some(
+        (event) =>
+          event.type === "session.config" &&
+          event.config.providerOptions.permission_preset === "danger-full-access",
+      ),
     ).toBe(false);
-    const config = events.findLast((event) => event.type === "session.config");
-    expect(config?.config.providerOptions.permission_preset).toBe("workspace-write");
   });
 
-  it("cancels a pending acknowledgement without applying on session close or clear", async () => {
+  it("cancels a pending acknowledgement without applying on clear", async () => {
     const { session, events, cwd } = await openGateSession();
-    const configuring = captureRejection(
-      session.configure({ providerOptions: { permission_preset: "danger-full-access" } }),
-    );
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
     session.cancelPendingAcknowledgements();
-    const failure = await configuring;
-    expect(failure).toMatchObject({ code: "PERMISSION_ACKNOWLEDGEMENT_DECLINED" });
+    await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === request.request.id,
+    );
     // A late Allow for the cancelled prompt must be a no-op, never a write.
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await delay(80);
+    expect(await permissionSets(cwd)).toEqual([]);
     expect(
-      (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
+      events.some(
+        (event) =>
+          event.type === "session.config" &&
+          event.config.providerOptions.permission_preset === "danger-full-access",
+      ),
     ).toBe(false);
-    expect(events.some((event) => event.type === "session.permission_resolved")).toBe(true);
+  });
+
+  it("cancels a pending acknowledgement on session close and refuses a late Allow", async () => {
+    const { session, events, cwd } = await openGateSession();
+    await session.configure({ providerOptions: { permission_preset: "auto" } });
+    const request = await waitForEvent(events, (event) => event.type === "session.permission");
+    await session.close();
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === request.request.id,
+      ),
+    ).toBe(true);
+    await session.answerPermission(request.request.id, { behavior: "allow" });
+    await delay(80);
+    expect(await permissionSets(cwd)).toEqual([]);
   });
 
   it("skips a stored gated preset on open with a notice and no prompt", async () => {
@@ -217,47 +260,33 @@ describe("gated permission presets", () => {
 
   it("gates the host-flagged auto preset with DSH's warning title", async () => {
     const { session, events, cwd } = await openGateSession();
-    const configuring = session.configure({
-      providerOptions: { permission_preset: "auto" },
-    });
+    await session.configure({ providerOptions: { permission_preset: "auto" } });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
     expect(request.request.title).toBe("Enable Auto permission (experimental)?");
     expect(request.request.description).toContain("separate model reviews them");
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    await configuring;
-    expect(
-      (await recordedRequests(cwd)).some(
-        (row) => row["method"] === "permissionPresets/set" && row["preset"] === "auto",
-      ),
-    ).toBe(true);
-    const config = events.findLast((event) => event.type === "session.config");
-    expect(config?.config.providerOptions.permission_preset).toBe("auto");
+    await waitForPreset(events, "auto");
+    expect(await permissionSets(cwd)).toMatchObject([{ preset: "auto" }]);
   });
 
   it("refuses a second gated selection while another acknowledgement is pending", async () => {
     const { session, events, cwd } = await openGateSession();
-    const first = session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
-    await waitForEvent(events, (event) => event.type === "session.permission");
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
+    const request = await waitForEvent(events, (event) => event.type === "session.permission");
     const second = await captureRejection(
       session.configure({ providerOptions: { permission_preset: "auto" } }),
     );
     expect(second).toMatchObject({ code: "PERMISSION_ACKNOWLEDGEMENT_PENDING" });
+    expect(events.filter((event) => event.type === "session.permission")).toHaveLength(1);
     // The first prompt still resolves and applies its own preset once.
-    const request = events.find((event) => event.type === "session.permission");
-    if (request === undefined) throw new Error("permission request missing");
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    await first;
-    const sets = (await recordedRequests(cwd)).filter(
-      (row) => row["method"] === "permissionPresets/set",
-    );
-    expect(sets).toMatchObject([{ preset: "danger-full-access" }]);
+    await waitForPreset(events, "danger-full-access");
+    expect(await permissionSets(cwd)).toMatchObject([{ preset: "danger-full-access" }]);
   });
 
-  it("refuses a preset withdrawn while its acknowledgement prompt was open", async () => {
+  it("applies nothing when the preset is withdrawn while its card is open", async () => {
     const { session, events, cwd } = await openGateSession();
-    const configuring = captureRejection(
-      session.configure({ providerOptions: { permission_preset: "danger-full-access" } }),
-    );
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
     // The host's catalog changes under the open prompt.
     await writeFile(
@@ -273,49 +302,53 @@ describe("gated permission presets", () => {
       "utf8",
     );
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    const failure = await configuring;
-    expect(failure).toMatchObject({ code: "PERMISSION_PRESET_UNAVAILABLE" });
+    const notice = await waitForEvent(
+      events,
+      (event) =>
+        event.type === "session.notice" && event.notice.title === "Permission preset not applied",
+    );
+    expect(notice.notice.description).toContain("no longer offers");
+    await delay(50);
+    expect(await permissionSets(cwd)).toEqual([]);
     expect(
-      (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
+      events.some(
+        (event) =>
+          event.type === "session.config" &&
+          event.config.providerOptions.permission_preset === "danger-full-access",
+      ),
     ).toBe(false);
   });
 
   it("cancels a pending acknowledgement when Paseo interrupts the session", async () => {
     const { session, events, cwd } = await openGateSession();
-    const configuring = captureRejection(
-      session.configure({ providerOptions: { permission_preset: "danger-full-access" } }),
-    );
-    await waitForEvent(events, (event) => event.type === "session.permission");
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
+    const request = await waitForEvent(events, (event) => event.type === "session.permission");
     await session.interrupt();
-    const failure = await configuring;
-    expect(failure).toMatchObject({ code: "PERMISSION_ACKNOWLEDGEMENT_DECLINED" });
     expect(
-      (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
-    ).toBe(false);
-    expect(events.some((event) => event.type === "session.permission_resolved")).toBe(true);
+      events.some(
+        (event) =>
+          event.type === "session.permission_resolved" &&
+          event.permissionId === request.request.id,
+      ),
+    ).toBe(true);
+    await session.answerPermission(request.request.id, { behavior: "allow" });
+    await delay(80);
+    expect(await permissionSets(cwd)).toEqual([]);
   });
 
   it("does not prompt or write when the gated preset is already effective", async () => {
     const { session, events, cwd } = await openGateSession();
-    const first = session.configure({
-      providerOptions: { permission_preset: "danger-full-access" },
-    });
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
     const request = await waitForEvent(events, (event) => event.type === "session.permission");
     await session.answerPermission(request.request.id, { behavior: "allow" });
-    await first;
+    await waitForPreset(events, "danger-full-access");
     const promptsBefore = events.filter((event) => event.type === "session.permission").length;
-    const setsBefore = (await recordedRequests(cwd)).filter(
-      (row) => row["method"] === "permissionPresets/set",
-    ).length;
-    await session.configure({
-      providerOptions: { permission_preset: "danger-full-access" },
-    });
-    expect(
-      events.filter((event) => event.type === "session.permission").length,
-    ).toBe(promptsBefore);
-    expect(
-      (await recordedRequests(cwd)).filter((row) => row["method"] === "permissionPresets/set")
-        .length,
-    ).toBe(setsBefore);
+    const setsBefore = (await permissionSets(cwd)).length;
+    await session.configure({ providerOptions: { permission_preset: "danger-full-access" } });
+    await delay(80);
+    expect(events.filter((event) => event.type === "session.permission")).toHaveLength(
+      promptsBefore,
+    );
+    expect((await permissionSets(cwd)).length).toBe(setsBefore);
   });
 });

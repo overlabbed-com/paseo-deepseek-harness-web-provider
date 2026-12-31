@@ -162,10 +162,12 @@ runtime store.
 - **Risk-gated permission presets** — DSH presets that require an explicit
   risk acknowledgement (DSH 0.4.1 marks `auto`, and its own UI also protects
   `danger-full-access`) are still selectable. Selecting one raises Paseo's
-  permission card with DSH's warning text; the provider applies the preset only
-  after Allow. Cancel leaves the current preset unchanged. The provider does
-  not apply a stored gated preset from an older session on open; select it in
-  Paseo to get the prompt.
+  permission card with DSH's warning text; the configure request settles
+  without a DSH write, so a message send or agent close does not wait behind
+  the card. The provider applies the preset only after Allow and then publishes
+  the new config. Cancel leaves the current preset unchanged, and a late Allow
+  never applies. The provider does not apply a stored gated preset from an
+  older session on open; select it in Paseo to get the prompt.
 - **Images** — native image blocks with DSH's attachment limits enforced
   before send; file attachments staged through the host's upload flow.
 
@@ -190,14 +192,22 @@ value the user sets explicitly for the instance still wins.
 
 DSH's permission catalog marks some presets as requiring a risk
 acknowledgement. The provider turns that into Paseo's agent permission prompt
-(`kind: "mode"`), with explicit allow and cancel actions. The provider waits
-for the answer before calling DSH's `permissionPresets/set`.
+(`kind: "mode"`), with explicit allow and cancel actions. The configure request
+settles as soon as the card is raised, without a DSH write, so a message send
+or agent close does not wait behind the card. Nothing is written until the
+user allows it.
 
-- Allowing applies the preset once. DSH's permission catalog is re-read while
-  the prompt is open, so the provider cannot apply a preset the host withdraws
-  on a stale approval.
+- Allowing applies the preset once and publishes the new config so Paseo shows
+  the effective value. DSH's permission catalog is re-read when Allow arrives,
+  so the provider cannot apply a preset the host withdraws on a stale approval;
+  a withdrawn preset leaves the current value in place and posts a warning
+  notice.
 - Cancelling (or clearing pending permissions when a new prompt supersedes
-  them) leaves the current preset in place and reports the change as refused.
+  them, an interrupt, a failed turn, or session close) resolves the card and
+  leaves the current preset in place. A late Allow never applies.
+- Selecting a second gated preset while a card is still open is refused with
+  no second card. Selecting the preset already in effect raises no prompt and
+  writes nothing.
 - The warning text for Auto and Full access is DSH 0.4.1's English copy. DSH's
   interactive reviewer controls and "don't remind me" preference stay in DSH;
   Paseo has no equivalent and always asks.
@@ -226,7 +236,8 @@ Agent teams select, and a Permissions select carrying DSH's preset names and
 descriptions. The provider no longer emits the deprecated `settings` array,
 but still accepts it from older callers. A permission preset that DSH marks
 for risk acknowledgement is routed through the permission prompt described
-above; the provider applies the setting only after Allow.
+above; the provider settles the change without writing and applies the setting
+after Allow.
 
 ## Troubleshooting
 

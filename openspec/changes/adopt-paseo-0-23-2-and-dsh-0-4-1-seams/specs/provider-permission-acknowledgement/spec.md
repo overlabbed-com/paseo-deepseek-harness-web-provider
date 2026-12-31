@@ -2,28 +2,33 @@
 
 ## Purpose
 
-Defines how the dsh-web provider requires an explicit risk acknowledgement, through Paseo's native permission prompt, before applying a DSH permission preset that removes safeguards.
+Defines how the dsh-web provider requires an explicit risk acknowledgement, through Paseo's native permission prompt, before applying a DSH permission preset that removes safeguards. The prompt does not hold Paseo's configure request open: the provider settles configure first, then applies the preset after Allow.
 
 ## ADDED Requirements
 
-### Requirement: Risky permission presets raise one Paseo permission request
+### Requirement: Risky permission presets raise one Paseo permission request and settle configure
 
-The provider SHALL gate a live change to a permission preset that the host catalog marks `requiresConfirmation: true`, or whose value is `auto` or `danger-full-access`, behind a Paseo permission request. The request SHALL be `kind: "mode"`, carry a unique id starting `dsh-permission-ack-`, offer allow and cancel actions, identify the preset in `metadata.permissionPreset`, and be raised before any `permissionPresets/set` call.
+The provider SHALL gate a live change to a permission preset marked `requiresConfirmation: true` by the host catalog, or named `auto` or `danger-full-access`, behind a Paseo permission request. The request SHALL be `kind: "mode"`, carry a unique `dsh-permission-ack-` id, offer allow and cancel actions, name the preset in `metadata.permissionPreset`, and precede any `permissionPresets/set` call. The provider SHALL settle configure without writing while the card is open.
 
 #### Scenario: Host flags a preset
 
 - **WHEN** the permission catalog marks `auto` with `requiresConfirmation: true` and Paseo configures the session to `auto`
-- **THEN** the provider emits a `session.permission` request with `kind: "mode"` and allow/cancel actions and sends no `permissionPresets/set` before the answer
+- **THEN** the provider emits a `session.permission` request with `kind: "mode"` and allow/cancel actions, completes the configure request without sending `permissionPresets/set`, and reports the current preset until the answer
 
 #### Scenario: Known risky built-in without the host flag
 
 - **WHEN** the permission catalog omits `requiresConfirmation` for `danger-full-access` and Paseo configures the session to `danger-full-access`
-- **THEN** the provider raises the permission request before any write
+- **THEN** the provider raises the permission request, settles the configure without writing, and reports the current preset until the answer
+
+#### Scenario: Configure settles before the answer
+
+- **WHEN** Paseo configures a gated preset and the user has not answered the card
+- **THEN** the provider completes the configure request, reports the current preset in `session.config`, and sends no `permissionPresets/set`
 
 #### Scenario: Ordinary preset
 
 - **WHEN** Paseo configures a session to a preset that is neither flagged nor in the known risky set, such as `read-only`
-- **THEN** the provider applies `permissionPresets/set` directly and raises no permission request
+- **THEN** the provider applies `permissionPresets/set` directly, completes the configure, and raises no permission request
 
 ### Requirement: Gated changes do not stack or prompt for a no-op
 
@@ -37,35 +42,35 @@ While one risk acknowledgement is pending for a session, a second gated permissi
 #### Scenario: Gated preset already in effect
 
 - **WHEN** Paseo configures the gated preset that the session already runs
-- **THEN** the provider raises no permission request and calls no `permissionPresets/set`
+- **THEN** the provider raises no permission request, calls no `permissionPresets/set`, and completes the configure
 
 ### Requirement: Allow applies only after a fresh catalog check
 
-After the user allows a gated preset, the provider SHALL re-read `permissionPresets/catalog` and call `permissionPresets/set` only if the preset is still offered. If the host withdrew the preset while the prompt was open, the configure request SHALL fail with a controlled error and no permission write SHALL occur.
+After Allow, the provider SHALL re-read `permissionPresets/catalog` and call `permissionPresets/set` only if the preset is still offered. An allowed preset SHALL apply after the configure has settled and publish the new config with `session.config`. If the host withdrew the preset, no write SHALL occur and a warning `session.notice` SHALL say the preset was not applied.
 
 #### Scenario: Allowed preset is still offered
 
 - **WHEN** the user allows the permission request for a preset the catalog still offers
-- **THEN** the provider calls `permissionPresets/set` once, the configure request completes, and the config reports the preset
+- **THEN** the provider calls `permissionPresets/set` once, publishes `session.config` reporting the preset, and resolves the permission request
 
 #### Scenario: Preset withdrawn before Allow
 
 - **WHEN** the catalog no longer offers the preset when the user allows the request
-- **THEN** the configure request fails with `PERMISSION_PRESET_UNAVAILABLE` and no `permissionPresets/set` is sent
+- **THEN** no `permissionPresets/set` is sent, the current preset stays, and a warning `session.notice` says the preset was not applied
 
 ### Requirement: Declined, cleared or closed acknowledgement applies nothing
 
-When the acknowledgement is denied or cancelled, or is superseded by `clearPendingPermissions`, an interrupt, a failed or canceled turn, or session close, the provider SHALL resolve the permission request, fail any waiting configure with a controlled error, and leave the current DSH permission preset unchanged without calling `permissionPresets/set`. A late allow after cancellation SHALL NOT apply the preset.
+When the acknowledgement is denied, cancelled, cleared, interrupted, or dropped by a failed or canceled turn or session close, the provider SHALL resolve the request and leave the preset unchanged without calling `permissionPresets/set`. A late Allow SHALL NOT apply. A clear prompt arriving before a queued configure raises its card SHALL fail that configure declined, with no card or write.
 
 #### Scenario: User declines the prompt
 
 - **WHEN** the user denies or cancels the permission request
-- **THEN** the request resolves, the configure fails with `PERMISSION_ACKNOWLEDGEMENT_DECLINED`, no `permissionPresets/set` is sent, and the current preset is unchanged
+- **THEN** the request resolves, no `permissionPresets/set` is sent, and the current preset is unchanged
 
 #### Scenario: Steering prompt clears pending permissions
 
 - **WHEN** a prompt carrying `clearPendingPermissions: true` arrives while an acknowledgement is pending
-- **THEN** the provider resolves the permission request, the waiting configure fails declined, and no write occurs
+- **THEN** the provider resolves the permission request, no write occurs, and a later allow cannot apply the preset
 
 #### Scenario: Steering prompt clears before the card is raised
 
@@ -75,12 +80,12 @@ When the acknowledgement is denied or cancelled, or is superseded by `clearPendi
 #### Scenario: Paseo interrupts or a turn fails while the prompt is pending
 
 - **WHEN** Paseo interrupts the session or a turn ends failed or canceled while an acknowledgement is pending
-- **THEN** the provider resolves the pending request, the waiting configure settles as declined, and a later allow cannot write
+- **THEN** the provider resolves the pending request, no write occurs, and a later allow cannot apply the preset
 
 #### Scenario: Session closes with a pending request
 
 - **WHEN** the session closes or its host fails while an acknowledgement is pending
-- **THEN** the pending request is resolved, the waiting configure settles as declined, and a later allow cannot write
+- **THEN** the pending request is resolved, no write occurs, and a later allow cannot apply the preset
 
 ### Requirement: Stored gated options are skipped with a warning notice
 

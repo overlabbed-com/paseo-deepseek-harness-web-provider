@@ -206,12 +206,14 @@ The two newer outbound shapes are the session controls (`controls` plus
 `providerOptions`, described above) and the provider-owned permission request
 used for a risk acknowledgement. The request is an agent-level
 `session.permission` event with `kind: "mode"`, a title/description carrying the
-DSH warning, and allow/cancel actions. Its answer arrives as
-`session.permission`, resolves the waiting configure before any DSH write, and
-is followed by `session.permission_resolved`. A stored gated permission on
-open is skipped with a warning notice, a prompt carrying
-`clearPendingPermissions` cancels the pending acknowledgement, and session
-close cancels it without applying.
+DSH warning, and allow/cancel actions. The configure request settles without a
+DSH write while the card is open. The answer arrives as `session.permission`,
+is followed by `session.permission_resolved`, and an Allow re-reads the
+catalog, writes `permissionPresets/set` only when the preset is still offered,
+and publishes `session.config`; a withdrawn preset posts a warning notice. A
+stored gated permission on open is skipped with a warning notice, a prompt
+carrying `clearPendingPermissions` cancels the pending acknowledgement, and
+session close cancels it without applying.
 
 ## Re-deriving the numbers
 

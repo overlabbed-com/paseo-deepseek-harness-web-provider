@@ -627,13 +627,16 @@ export class Session {
   >();
   /**
    * Provider-owned risk acknowledgements for confirmation-gated permission
-   * presets. Paseo's permission response for one of these never goes to the
-   * DSH host: it resolves the waiting `configure` before any host write.
+   * presets. Paseo's answer never goes to the DSH host on its own: an Allow
+   * applies the preset after the configure request has already settled, and a
+   * late Allow after cancellation finds no entry here and writes nothing.
    */
   private readonly pendingAcknowledgements = new Map<
     string,
-    { preset: string; resolve: (allowed: boolean) => void }
+    { preset: string; option: PermissionOption }
   >();
+  /** Serials allowed acknowledgements in answer order after configure settled. */
+  private acknowledgementApplyTail: Promise<void> = Promise.resolve();
   /**
    * A clearPendingPermissions prompt arrived while a configure was queued
    * behind other session work, before it could raise its card. The next
@@ -1116,16 +1119,19 @@ export class Session {
    * are validated before the first host write.
    *
    * A live change to a confirmation-gated permission preset raises Paseo's
-   * permission prompt and waits: nothing is written until the user allows it.
-   * Stored create-time options are advisory — a gated value is skipped with a
-   * notice rather than blocking the open on a prompt the user did not request.
+   * permission prompt and settles the configure without writing: Paseo holds
+   * its agent lifecycle lock until configure returns, so waiting here would
+   * block a message send or agent close behind the open card. The allowed
+   * write runs after the answer and publishes the new config. Stored
+   * create-time options are advisory — a gated value is skipped with a notice
+   * rather than blocking the open on a prompt the user did not request.
    */
   private async applySessionSettings(
     settings: Record<string, unknown>,
     source: "live" | "stored",
   ): Promise<void> {
     const next = this.normalizeSessionSettings(settings);
-    let permissionAcknowledged = false;
+    let pendingAcknowledgement: PermissionOption | undefined;
     let skipPermissionWrite = false;
     if (next.permissionPreset !== undefined) {
       const option = this.permissionOptions.find(
@@ -1148,32 +1154,28 @@ export class Session {
             });
             next.permissionPreset = undefined;
           } else {
-            const allowed = await this.requestPermissionAcknowledgement(option);
-            if (!allowed) {
+            if (this.clearAcknowledgementDeferred) {
+              this.clearAcknowledgementDeferred = false;
               throw new DshError(
                 "Permission preset not changed: the risk acknowledgement was declined.",
                 "PERMISSION_ACKNOWLEDGEMENT_DECLINED",
               );
             }
-            permissionAcknowledged = true;
-            // The catalog can change while the user reads the prompt. A
-            // withdrawn preset must not be applied on an old approval.
-            await this.loadPermissionCatalog(true);
-            if (
-              !this.permissionOptions.some(
-                (candidate) => candidate.value === next.permissionPreset,
-              )
-            ) {
+            if (this.pendingAcknowledgements.size > 0) {
               throw new DshError(
-                `DSH no longer offers the permission preset ${JSON.stringify(next.permissionPreset)}`,
-                "PERMISSION_PRESET_UNAVAILABLE",
+                "Permission preset not changed: another risk acknowledgement is already pending for this session",
+                "PERMISSION_ACKNOWLEDGEMENT_PENDING",
               );
             }
+            // The write waits for the answer. Clear the value so the normal
+            // write path skips it, and raise the card after the other settings
+            // apply, so a refused Plan or teams write leaves no open card.
+            pendingAcknowledgement = option;
+            next.permissionPreset = undefined;
           }
         } else {
           // Already the effective preset: re-applying it is not a new risk
           // decision, and no host write is needed on every config echo.
-          permissionAcknowledged = true;
           skipPermissionWrite = true;
         }
       }
@@ -1181,7 +1183,7 @@ export class Session {
     // Apply the risk-bearing setting first: if the host refuses it after a
     // successful acknowledgement, neither Plan nor Agent teams is left changed.
     if (next.permissionPreset !== undefined && !skipPermissionWrite) {
-      await this.applyPermissionSetting(next.permissionPreset, permissionAcknowledged);
+      await this.applyPermissionSetting(next.permissionPreset, false);
     }
     if (next.planMode !== undefined && next.planMode !== this.planActive) {
       const active = next.planMode;
@@ -1197,6 +1199,9 @@ export class Session {
       });
       if (!result.ok) throw new DshError(result.error.message, result.error.code);
       this.teamEnabled = next.agentTeam;
+    }
+    if (pendingAcknowledgement !== undefined) {
+      this.raisePermissionAcknowledgement(pendingAcknowledgement);
     }
   }
 
@@ -1222,9 +1227,8 @@ export class Session {
 
   async interrupt(): Promise<void> {
     if (this.closed) return;
-    // Paseo resolves its pending permission cards locally on Stop; the
-    // provider's waiting risk acknowledgement must settle too, or the queued
-    // configure would hold the session lane forever.
+    // Paseo resolves its pending permission cards locally on Stop; a pending
+    // risk acknowledgement must drop too, so a late Allow cannot apply it.
     this.cancelPendingAcknowledgements();
     // Capture the turn before awaiting the cancel reply: the host may abort
     // this turn and start the next queued one before the reply is processed.
@@ -2350,7 +2354,12 @@ export class Session {
         sessionId: this.options.id,
         permissionId,
       });
-      acknowledgement.resolve(response.behavior === "allow");
+      if (response.behavior === "allow") {
+        // The configure request has already settled; apply in answer order.
+        this.acknowledgementApplyTail = this.acknowledgementApplyTail
+          .then(() => this.applyAcknowledgedPreset(acknowledgement))
+          .catch(() => undefined);
+      }
       return;
     }
     const approval = this.pendingApprovals.get(permissionId);
@@ -3781,8 +3790,8 @@ export class Session {
     error: ProviderError | undefined,
   ): void {
     // A failed or canceled turn clears Paseo's pending permission cards
-    // locally. Settle any waiting risk acknowledgement instead of leaving the
-    // configure suspended and the session queue wedged.
+    // locally. Drop any open risk acknowledgement too, so a late Allow cannot
+    // apply a preset the turn no longer has in front of the user.
     if (state !== "completed") this.cancelPendingAcknowledgements();
     this.currentTurn = null;
     // D-14: usage emission is projection-driven (the tokenUsage frame for the
@@ -4513,39 +4522,72 @@ export class Session {
   }
 
   /**
-   * Ask Paseo's own permission UI for a risk acknowledgement before a gated
-   * preset is applied. The prompt is agent-level (Paseo stores permissions per
-   * agent, not per turn) and its answer bypasses the provider's session queue,
-   * so this can wait inside `configure` without blocking the answer.
+   * Raise Paseo's own permission card for one gated preset. The configure
+   * request settles before the user answers; the answer arrives on the control
+   * path and an Allow runs `applyAcknowledgedPreset` after it.
    */
-  private requestPermissionAcknowledgement(option: PermissionOption): Promise<boolean> {
-    if (this.clearAcknowledgementDeferred) {
-      this.clearAcknowledgementDeferred = false;
-      return Promise.resolve(false);
-    }
-    if (this.pendingAcknowledgements.size > 0) {
-      return Promise.reject(
-        new DshError(
-          "Another permission acknowledgement is already pending for this session",
-          "PERMISSION_ACKNOWLEDGEMENT_PENDING",
-        ),
-      );
-    }
+  private raisePermissionAcknowledgement(option: PermissionOption): void {
     const id = `dsh-permission-ack-${randomUUID()}`;
     const request = buildPermissionAcknowledgementRequest(option, id);
-    return new Promise<boolean>((resolve) => {
-      this.pendingAcknowledgements.set(id, { preset: option.value, resolve });
-      try {
+    this.pendingAcknowledgements.set(id, { preset: option.value, option });
+    try {
+      this.options.emit({
+        type: "session.permission",
+        sessionId: this.options.id,
+        request,
+      });
+    } catch (error) {
+      this.pendingAcknowledgements.delete(id);
+      throw error;
+    }
+  }
+
+  /**
+   * Finish an allowed acknowledgement after the configure already settled. The
+   * catalog is re-read so a preset the host withdrew while the card was open is
+   * never written. A withdrawal or refusal becomes a warning notice because no
+   * configure request is left to fail.
+   */
+  private async applyAcknowledgedPreset(entry: {
+    preset: string;
+    option: PermissionOption;
+  }): Promise<void> {
+    try {
+      if (this.closed || entry.preset === this.permissionPreset) return;
+      await this.loadPermissionCatalog(true);
+      if (this.closed) return;
+      if (!this.permissionOptions.some((candidate) => candidate.value === entry.preset)) {
         this.options.emit({
-          type: "session.permission",
+          type: "session.notice",
           sessionId: this.options.id,
-          request,
+          notice: {
+            id: `permission-ack-withdrawn-${entry.preset}`,
+            severity: "warning",
+            title: "Permission preset not applied",
+            description: `DSH no longer offers the permission preset "${entry.option.name}".`,
+          },
         });
-      } catch (error) {
-        this.pendingAcknowledgements.delete(id);
-        throw error;
+        this.emitConfig();
+        return;
       }
-    });
+      await this.applyPermissionSetting(entry.preset, true);
+      if (this.closed) return;
+      this.emitConfig();
+    } catch (error) {
+      if (this.closed) return;
+      this.options.emit({
+        type: "session.notice",
+        sessionId: this.options.id,
+        notice: {
+          id: `permission-ack-failed-${entry.preset}`,
+          severity: "warning",
+          title: "Permission preset not applied",
+          description: `DSH could not apply the permission preset "${entry.option.name}": ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        },
+      });
+    }
   }
 
   /**
@@ -4555,15 +4597,14 @@ export class Session {
    */
   cancelPendingAcknowledgements(): void {
     if (this.pendingAcknowledgements.size === 0) return;
-    const pending = [...this.pendingAcknowledgements.entries()];
+    const pending = [...this.pendingAcknowledgements.keys()];
     this.pendingAcknowledgements.clear();
-    for (const [permissionId, entry] of pending) {
+    for (const permissionId of pending) {
       this.options.emit({
         type: "session.permission_resolved",
         sessionId: this.options.id,
         permissionId,
       });
-      entry.resolve(false);
     }
   }
 

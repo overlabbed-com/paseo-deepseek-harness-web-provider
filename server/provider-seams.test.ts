@@ -146,7 +146,7 @@ describe("Paseo 0.23.2 provider seams", () => {
     expect(profiles.at(-1)).toBe("web");
   });
 
-  it("raises the acknowledgement through provider dispatch and applies after Allow", async () => {
+  it("settles configure before the answer and applies the preset after Allow", async () => {
     const { cwd, connection, events, send, wait, open } = await connect();
     await open();
     const before = (await recordedRequests(cwd)).filter(
@@ -158,12 +158,21 @@ describe("Paseo 0.23.2 provider seams", () => {
       sessionId: "s",
       changes: { providerOptions: { permission_preset: "danger-full-access" } },
     });
+    // The configure request settles while the card is still open, so Paseo's
+    // agent lifecycle lock cannot hold a send or close behind it.
+    await wait(
+      (event) => event.type === "request.completed" && event.requestId === "configure-ack-allow",
+    );
     const request = await wait((event) => event.type === "session.permission");
     expect(request.request.kind).toBe("mode");
     expect(
       (await recordedRequests(cwd)).filter((row) => row["method"] === "permissionPresets/set")
         .length,
     ).toBe(before);
+    expect(
+      events.findLast((event) => event.type === "session.config")?.config.providerOptions
+        .permission_preset,
+    ).toBe("workspace-write");
     await connection.send({
       type: "session.permission",
       sessionId: "s",
@@ -171,7 +180,9 @@ describe("Paseo 0.23.2 provider seams", () => {
       response: { behavior: "allow" },
     });
     await wait(
-      (event) => event.type === "request.completed" && event.requestId === "configure-ack-allow",
+      (event) =>
+        event.type === "session.config" &&
+        event.config.providerOptions.permission_preset === "danger-full-access",
     );
     const rows = await recordedRequests(cwd);
     expect(
@@ -202,6 +213,9 @@ describe("Paseo 0.23.2 provider seams", () => {
       sessionId: "s",
       changes: { providerOptions: { permission_preset: "danger-full-access" } },
     });
+    await wait(
+      (event) => event.type === "request.completed" && event.requestId === "configure-ack-deny",
+    );
     const request = await wait((event) => event.type === "session.permission");
     await connection.send({
       type: "session.permission",
@@ -209,16 +223,18 @@ describe("Paseo 0.23.2 provider seams", () => {
       permissionId: request.request.id,
       response: { behavior: "deny", message: "not now" },
     });
-    const failed = await wait(
-      (event) => event.type === "request.failed" && event.requestId === "configure-ack-deny",
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === request.request.id,
     );
-    expect(failed.error.code).toBe("PERMISSION_ACKNOWLEDGEMENT_DECLINED");
+    await new Promise((resolve) => setTimeout(resolve, 80));
     expect(
       (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
     ).toBe(false);
   });
 
-  it("cancels the waiting acknowledgement when a prompt clears pending permissions", async () => {
+  it("cancels a pending acknowledgement when a prompt clears pending permissions", async () => {
     const { cwd, send, wait, open } = await connect();
     await open();
     await send({
@@ -227,7 +243,10 @@ describe("Paseo 0.23.2 provider seams", () => {
       sessionId: "s",
       changes: { providerOptions: { permission_preset: "danger-full-access" } },
     });
-    await wait((event) => event.type === "session.permission");
+    await wait(
+      (event) => event.type === "request.completed" && event.requestId === "configure-ack-clear",
+    );
+    const request = await wait((event) => event.type === "session.permission");
     const promptId = "prompt-clears-ack";
     await send({
       type: "session.prompt",
@@ -239,15 +258,55 @@ describe("Paseo 0.23.2 provider seams", () => {
         input: { type: "message", content: [{ type: "text", text: "go on" }] },
       },
     });
-    const failed = await wait(
-      (event) => event.type === "request.failed" && event.requestId === "configure-ack-clear",
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === request.request.id,
     );
-    expect(failed.error.code).toBe("PERMISSION_ACKNOWLEDGEMENT_DECLINED");
     await wait(
       (event) => event.type === "session.prompt_result" && event.clientMessageId === promptId,
     );
+    await new Promise((resolve) => setTimeout(resolve, 80));
     expect(
       (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
+    ).toBe(false);
+  });
+
+  it("cancels a pending acknowledgement on session close and ignores a late Allow", async () => {
+    const { cwd, connection, events, send, wait, open } = await connect();
+    await open();
+    await send({
+      type: "session.configure",
+      requestId: "configure-ack-close",
+      sessionId: "s",
+      changes: { providerOptions: { permission_preset: "auto" } },
+    });
+    await wait(
+      (event) => event.type === "request.completed" && event.requestId === "configure-ack-close",
+    );
+    const request = await wait((event) => event.type === "session.permission");
+    await send({ type: "session.close", requestId: "close-ack", sessionId: "s" });
+    await wait(
+      (event) =>
+        event.type === "session.permission_resolved" &&
+        event.permissionId === request.request.id,
+    );
+    await connection.send({
+      type: "session.permission",
+      sessionId: "s",
+      permissionId: request.request.id,
+      response: { behavior: "allow" },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      (await recordedRequests(cwd)).some((row) => row["method"] === "permissionPresets/set"),
+    ).toBe(false);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "session.config" &&
+          event.config.providerOptions.permission_preset === "auto",
+      ),
     ).toBe(false);
   });
 

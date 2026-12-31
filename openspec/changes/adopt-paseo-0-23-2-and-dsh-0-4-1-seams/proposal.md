@@ -71,11 +71,14 @@ placement, instance configuration and mode reporting.
 
 - Gate a gated preset selection behind Paseo's native agent permission request
   (`kind: "mode"`, unique `dsh-permission-ack-*` id, explicit allow and cancel
-  actions) and wait; no DSH write happens before the answer.
+  actions). Settle the configure request without a DSH write so Paseo's agent
+  lifecycle lock stays free for a message send or an agent close; nothing is
+  written before the answer.
 - After Allow, re-read the permission catalog and call `permissionPresets/set`
-  only if the preset is still offered. Decline, cancellation,
-  `clearPendingPermissions` and session close fail the waiting configure
-  without writing; a late Allow after cancellation cannot apply.
+  only if the preset is still offered, then publish the new config. A
+  withdrawn preset posts a warning notice. Decline, cancellation,
+  `clearPendingPermissions`, interrupt and session close cancel the pending
+  request without writing; a late Allow after cancellation cannot apply.
 - Skip a stored gated create-time option with a warning notice instead of
   applying it or prompting on open; the user selects the preset in Paseo to
   receive the prompt.
@@ -84,8 +87,8 @@ placement, instance configuration and mode reporting.
   generic risk sentence plus host name and description for any other flagged
   preset. The copy is plain text for Paseo's permission card.
 - If the live idle-prompt checkpoint fails (Paseo does not show or answer the
-  card for an idle session, or configure waits forever), stop and bring back a
-  Paseo-plugin fallback design rather than shipping a partial gate.
+  card for an idle session), stop and bring back a Paseo-plugin fallback
+  design rather than shipping a partial gate.
 
 ### Surface snapshot, diff and seam inventory
 
