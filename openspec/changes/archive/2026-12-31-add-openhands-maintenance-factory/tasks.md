@@ -15,11 +15,15 @@
 
 ## 2. Cluster factory and pilot
 
-- [ ] 2.1 Connect the cluster OpenHands factory to this repository: create the `factory-triage`, `ready-for-dev`, `openhands-review`, `priority:low`, `priority:medium` and `priority:high` labels, and point the factory and watchdog at this repository.
+- [x] 2.1 Connect the cluster OpenHands factory to this repository: create the `factory-triage`, `ready-for-dev`, `openhands-review`, `priority:low`, `priority:medium` and `priority:high` labels, and point the factory and watchdog at this repository.
   Verify: `gh label list` shows all six labels and a factory run targets `overlabbed-com/paseo-deepseek-harness-web-provider`.
-- [ ] 2.2 Run a pilot issue through the factory: triage, `ready-for-dev`, a `factory/issue-<number>` branch, an OpenSpec change, a ready pull request with `Closes #<number>`, `openhands-review`, exact-head review and the watchdog merge gate.
+  Evidence: on 2026-12-31 the six labels existed, `dsh-triage` was dispatched against this repository, and the target factory ran the pilot issue to a merged pull request.
+- [x] 2.2 Run a pilot issue through the factory: triage, `ready-for-dev`, a `factory/issue-<number>` branch, an OpenSpec change, a ready pull request with `Closes #<number>`, `openhands-review`, exact-head review and the watchdog merge gate.
   Verify: the pilot pull request shows `test`, `mutation`, `openspec` and `factory-methodology` passing on the exact head commit, and the merge happens only after review on that head.
-- [ ] 2.3 Confirm the factory environment has no production credentials and performs no Paseo plugin reload, DSH runtime update or Studio deployment.
+  Evidence: issue #21 received `ready-for-dev` and `priority:low`; PR #22 opened on `factory/issue-21` at head `5c6ac1ae9359` with `Closes #21`; all four checks passed; the reviewer approved that head and both `software-factory/*` statuses succeeded; watchdog run `11cacb26` merged it as `786a342d6ee7` at 21:49:19Z and issue #21 closed.
+- [x] 2.3 Confirm the factory environment has no production credentials and performs no Paseo plugin reload, DSH runtime update or Studio deployment.
   Verify: the factory run environment has no Studio credentials and the pilot pull request changes only this repository.
-- [ ] 2.4 Archive this change after the pilot confirms the contract: `npx openspec archive add-openhands-maintenance-factory --yes`.
+  Evidence: PR #22 changed only `README.md` and `openspec/**`; the Canvas factory used only its eight role-scoped GitHub tokens and made no Paseo plugin reload, DSH runtime update or Studio deployment.
+- [x] 2.4 Archive this change after the pilot confirms the contract: `npx openspec archive add-openhands-maintenance-factory --yes`.
   Verify: `openspec/specs/software-factory-maintenance/spec.md` exists, `openspec/changes/add-openhands-maintenance-factory/` is gone, and `npm run test:openspec` exits 0.
+  Evidence: archived on 2026-12-31 as `openspec/changes/archive/2026-12-31-add-openhands-maintenance-factory/`; the durable spec exists and `npm run test:openspec` passes.
