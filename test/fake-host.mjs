@@ -44,7 +44,7 @@ function record(method, data) {
 const argv = process.argv.slice(2);
 // Test observation channel: the host's own launch argv, so the suite can assert
 // what the provider passed at boot (e.g. the isolation --patch, S-03).
-void record("host-argv", { argv });
+void record("host-argv", { argv, pluginDataDir: process.env.DSH_WEB_PLUGIN_DATA_DIR ?? null });
 const portFlag = argv.indexOf("--port");
 const port = portFlag >= 0 ? Number(argv[portFlag + 1] ?? "0") : 0;
 
@@ -1452,17 +1452,40 @@ function dispatchSession(method, request, res, rpcId) {
       ok(res, rpcId, { currentValue: target.permission });
       return;
     }
-    case "permissionPresets/catalog":
-      ok(res, rpcId, {
+    case "permissionPresets/catalog": {
+      const defaultCatalog = {
         options: [
           { value: "read-only", name: "Read Only" },
           { value: "workspace-write", name: "Workspace Write" },
+          {
+            value: "auto",
+            name: "Auto",
+            description: "Automated review before commands run.",
+            requiresConfirmation: true,
+          },
           { value: "danger-full-access", name: "Full access" },
         ],
         defaultOptions: [],
-        defaultPreset: "danger-full-access",
-      });
+        // The host's current session permission is workspace-write, so the
+        // fixture's default must match it: resetting a permission preset
+        // returns to workspace-write rather than silently selecting the
+        // confirmation-gated Full access preset.
+        defaultPreset: "workspace-write",
+      };
+      // Test-only catalog replacement: a test can write
+      // `<DSH_HOME>/fake-permission-catalog.json` to withdraw or add a preset
+      // while a permission prompt is open.
+      let catalog = defaultCatalog;
+      try {
+        const raw = readFileSync(join(process.env.DSH_HOME ?? "", "fake-permission-catalog.json"), "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && Array.isArray(parsed.options)) catalog = parsed;
+      } catch {
+        // No override file: use the standard fixture catalog.
+      }
+      ok(res, rpcId, catalog);
       return;
+    }
     case "$events/result":
       acceptWaterfallAnswer(request, res, rpcId);
       return;
@@ -1875,7 +1898,18 @@ function acceptPrompt(request, res, rpcId) {
   // dsh may start the turn before the prompt call returns; emit the start first
   // so the suite pins the admission race.
   broadcast(session, { type: "turn/start", data: { turn } });
-  ok(res, rpcId, { accepted: true });  // The host asks the user a question mid-turn (ask_user_question / exit_plan_mode).
+  // DSH 0.4.1 added the optional `admitted` receipt. Prompt-text markers let a
+  // test exercise true, false and an older host's absent field without a new
+  // fixture process.
+  const admitted = text.includes("admitted-true")
+    ? true
+    : text.includes("admitted-false")
+      ? false
+      : undefined;
+  ok(res, rpcId, {
+    accepted: true,
+    ...(admitted === undefined ? {} : { admitted }),
+  });  // The host asks the user a question mid-turn (ask_user_question / exit_plan_mode).
   console.error("[fake] prompt text:", JSON.stringify(text));
   if (text.includes("select-preset")) {
     // The host publishes the preset selection as a whole-value projection
@@ -2778,6 +2812,40 @@ server.on("upgrade", (req, socket) => {
         }
         eventStreams.add(stream);
         send(stream, { type: "ready", clientId: "fake-client", host: { home: "/tmp" } });
+        return;
+      }
+      if (frame.endpoint === "session/searchStream") {
+        // DSH 0.4.0-alpha.2's streaming search: `matches` batches then one
+        // `done` frame. The unary session/search below remains as an old-host
+        // record only; the provider must call this stream.
+        if (FAIL_ENDPOINTS.includes("session/searchStream")) {
+          write({
+            type: "error",
+            streamId: frame.streamId,
+            error: {
+              code: "gateway/method-unavailable",
+              message: "session/searchStream is unavailable on this host",
+              details: {},
+            },
+          });
+          return;
+        }
+        const query = String(frame.payload?.args?.request?.query ?? "").toLowerCase();
+        void record("session/searchStream", { query });
+        const items = LIST_ROWS.filter(
+          (row) =>
+            SEARCH_INDEX.has(row.sessionId) &&
+            (SEARCH_INDEX.get(row.sessionId).toLowerCase().includes(query) ||
+              (typeof row.projections?.values?.title === "string" &&
+                row.projections.values.title.toLowerCase().includes(query))),
+        ).map((row) => ({
+          sessionId: row.sessionId,
+          field: "prompt",
+          snippet: SEARCH_INDEX.get(row.sessionId) ?? row.projections.values.title,
+          highlights: [],
+        }));
+        send(stream, { type: "matches", items });
+        send(stream, { type: "done", hasMore: false, available: true, complete: true });
         return;
       }
       if (frame.endpoint === "session/follow") {

@@ -168,6 +168,25 @@ describe("dsh-web-host.sh managed runtime precedence", () => {
     expect(result.stdout.trim()).toBe("7.7.7");
   });
 
+  it("uses Paseo's explicit plugin data directory for the managed runtime store", () => {
+    if (!hasDefaults) return; // `defaults` is macOS-only; plist --version is proven there
+    const dir = tempDir();
+    const dataDir = join(dir, "explicit", "dsh-web-provider");
+    const bundle = join(dataDir, "runtimes", "8.8.8", "DeepSeek Harness.app");
+    writePlist(bundle, "8.8.8");
+    mkdirSync(join(bundle, "Contents", "Resources"), { recursive: true });
+    writeFileSync(join(bundle, "Contents", "Resources", "app.asar"), "asar", "utf8");
+    writeFileSync(join(dataDir, "runtimes", "current"), "8.8.8\n", "utf8");
+    const result = probe({
+      HOME: join(dir, "unused-home"),
+      PASEO_HOME: join(dir, ".other-paseo"),
+      DSH_WEB_PLUGIN_DATA_DIR: dataDir,
+      DSH_BIN: join(dir, "missing-dsh"),
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe("8.8.8");
+  });
+
   it("warns and falls through when the managed pointer is invalid or names a missing bundle", () => {
     const dir = tempDir();
     const runtimeRoot = join(dir, ".paseo", "plugin-data", "dsh-web-provider", "runtimes");

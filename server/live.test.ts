@@ -36,8 +36,7 @@ const TIMEOUT = 240_000;
 function planToggle(value: boolean) {
   return (event: ProviderEvent): boolean =>
     event.type === "session.config" &&
-    (event.config.settings?.some((setting) => setting.id === "plan_mode" && setting.value === value) ??
-      false);
+    event.config.providerOptions?.plan_mode === value;
 }
 
 async function dshBinary(): Promise<string> {
@@ -145,19 +144,28 @@ live("dsh-web live", () => {
       const modes = config.config.modes;
       expect(modes.length).toBeGreaterThan(0);
       expect(modes.map((mode) => mode.id)).toContain("standard");
-      expect(config.config.settings?.some((setting) => setting.id === "plan_mode")).toBe(true);
-      const permission = config.config.settings?.find(
-        (setting) => setting.id === "permission_preset",
+      expect(modes.every((mode) => mode.label.length > 0)).toBe(true);
+      const controls = config.config.controls ?? [];
+      expect(controls.find((control) => control.key === "plan_mode")?.type).toBe("toggle");
+      expect(typeof config.config.providerOptions?.plan_mode).toBe("boolean");
+      const permission = controls.find(
+        (control) => control.key === "permission_preset",
       );
       expect(permission?.type).toBe("select");
       if (permission?.type === "select") {
-        expect(permission.options.map((option) => option.value)).toEqual(
-          expect.arrayContaining(["read-only", "workspace-write", "danger-full-access"]),
+        // The host's own permissionPresets/catalog decides which presets are
+        // offered (read directly in the wire-conformance block below); the
+        // control lists those choices and the committed value is one of them.
+        expect(permission.choices.length).toBeGreaterThan(0);
+        const committed = config.config.providerOptions?.permission_preset;
+        expect(typeof committed).toBe("string");
+        expect(permission.choices.map((choice) => choice.value)).toContain(committed);
+        console.log(
+          `PASS check=permission-preset :: ${String(committed ?? "unset")} offered=${permission.choices
+            .map((choice) => choice.value)
+            .join(",")}`,
         );
-        console.log(`PASS check=permission-preset :: ${permission.value ?? "unset"}`);
       }
-      const creator = modes.find((mode) => mode.id === "cordis");
-      if (creator !== undefined) expect(creator.label).toBe("Creator");
       console.log(
         `PASS check=presets :: ${modes.map((mode) => `${mode.id}=${mode.label}`).join(", ")}`,
       );
@@ -193,6 +201,67 @@ live("dsh-web live", () => {
         });
         await wait((event) => event.type === "session.config" && event.config.mode === original);
         console.log(`PASS check=preset-restore :: ${original}`);
+      }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "applies an ordinary permission preset without an acknowledgement",
+    async () => {
+      const config = await wait((event) => event.type === "session.config");
+      if (config.type !== "session.config") throw new Error("config missing");
+      const permission = config.config.controls?.find(
+        (control) => control.key === "permission_preset",
+      );
+      if (permission?.type !== "select") {
+        throw new Error("the host offers no permission preset control");
+      }
+      const current = config.config.providerOptions?.permission_preset;
+      // Only non-gated presets are safe to drive here. Gated presets raise a
+      // Paseo acknowledgement card (permission-ack.ts) and would wait for an
+      // answer this test does not give.
+      const gated = new Set(["auto", "danger-full-access"]);
+      const safe = permission.choices.find(
+        (choice) => !gated.has(choice.value) && choice.value !== current,
+      );
+      if (safe === undefined) {
+        console.log("PROBE check=permission-safe :: no alternate safe preset offered");
+        return;
+      }
+      await send({
+        type: "session.configure",
+        requestId: "permission-safe",
+        sessionId: "live-1",
+        changes: { providerOptions: { permission_preset: safe.value } },
+      });
+      await wait(
+        (event) =>
+          event.type === "request.completed" && event.requestId === "permission-safe",
+      );
+      await wait(
+        (event) =>
+          event.type === "session.config" &&
+          event.config.providerOptions?.permission_preset === safe.value,
+      );
+      console.log(`PASS check=permission-safe :: ${safe.value}`);
+      // Restore the opened preset when it is itself safe; a gated original
+      // would prompt and is left alone.
+      if (typeof current === "string" && !gated.has(current)) {
+        await send({
+          type: "session.configure",
+          requestId: "permission-restore",
+          sessionId: "live-1",
+          changes: { providerOptions: { permission_preset: current } },
+        });
+        await wait(
+          (event) =>
+            event.type === "request.completed" && event.requestId === "permission-restore",
+        );
+        const restored = events.findLast((event) => event.type === "session.config");
+        if (restored?.type !== "session.config") throw new Error("config missing");
+        expect(restored.config.providerOptions?.permission_preset).toBe(current);
+        console.log(`PASS check=permission-restore :: ${current}`);
       }
     },
     TIMEOUT,
@@ -618,6 +687,35 @@ live("dsh-web live wire conformance", () => {
         }),
     };
   }
+
+  it(
+    "reads the permission preset catalog and its gated options directly",
+    async () => {
+      const result = await host.wire.call("permissionPresets/catalog", {});
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error.message);
+      const catalog = result.value as {
+        options?: Array<{ value?: string; requiresConfirmation?: boolean }>;
+        defaultPreset?: string;
+      };
+      const options = catalog.options ?? [];
+      expect(options.length).toBeGreaterThan(0);
+      expect(typeof catalog.defaultPreset).toBe("string");
+      expect(options.map((option) => option.value)).toContain(catalog.defaultPreset);
+      const gated = options.filter(
+        (option) =>
+          option.requiresConfirmation === true ||
+          option.value === "auto" ||
+          option.value === "danger-full-access",
+      );
+      console.log(
+        `PASS check=permission-catalog :: default=${String(catalog.defaultPreset)} options=${options
+          .map((option) => `${String(option.value)}${option.requiresConfirmation === true ? "*" : ""}`)
+          .join(",")} gated=${gated.map((option) => String(option.value)).join(",")}`,
+      );
+    },
+    TIMEOUT,
+  );
 
   it(
     "reports an error frame for bad args and for a unary method, and keeps the socket",

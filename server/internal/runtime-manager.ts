@@ -45,7 +45,12 @@ const APP_NAME = "DeepSeek Harness.app";
 
 /** `<PASEO_HOME>/plugin-data/dsh-web-provider/runtimes/` */
 export function runtimeRootFor(paseoHome: string): string {
-  return join(paseoHome, "plugin-data", PLUGIN_ID, "runtimes");
+  return runtimeRootForDataDir(join(paseoHome, "plugin-data", PLUGIN_ID));
+}
+
+/** Paseo's explicit plugin data directory, already resolved for this plugin. */
+export function runtimeRootForDataDir(dataDir: string): string {
+  return join(dataDir, "runtimes");
 }
 
 export function managedBundlePath(root: string, version: string): string {
@@ -152,12 +157,16 @@ export function resolveActiveBundle(
   launch: { env?: Record<string, string> } | undefined,
   paseoHome: string,
   appBundlePath: string = DEFAULT_APP_BUNDLE,
+  dataDir?: string,
 ): ActiveBundle {
   const explicit = launch?.env?.DSH_APP_BUNDLE;
   if (typeof explicit === "string" && explicit !== "") {
     return { kind: "explicit", bundlePath: explicit };
   }
-  const managed = getManagedRuntime(runtimeRootFor(paseoHome), "current");
+  const managed = getManagedRuntime(
+    dataDir === undefined ? runtimeRootFor(paseoHome) : runtimeRootForDataDir(dataDir),
+    "current",
+  );
   if (managed.status === "valid") {
     return { kind: "managed", bundlePath: managed.bundlePath, version: managed.version };
   }
@@ -175,6 +184,8 @@ export interface RuntimeDependencies {
   home?: string;
   env?: NodeJS.ProcessEnv;
   paseoHome?: string;
+  /** Paseo's explicit plugin data directory; the source of truth when set. */
+  dataDir?: string;
   settingsPath?: string;
   appBundlePath?: string;
   launcherPath?: string;
@@ -503,7 +514,10 @@ export async function performRuntimeUpdate(
   const home = request.home ?? homedir();
   const env = request.env ?? process.env;
   const paseoHome = request.paseoHome ?? env.PASEO_HOME ?? join(home, ".paseo");
-  const launcherPath = request.launcherPath ?? launcherCommand();
+  // An explicit plugin data directory selects the stable stub the provider
+  // registered; resolving without it would compare against the old
+  // PASEO_HOME-convention stub (or `dsh`) and refuse every update.
+  const launcherPath = request.launcherPath ?? launcherCommand(request.dataDir);
   const signal = request.signal;
   const report = (text: string): void => {
     try {
@@ -544,7 +558,8 @@ export async function performRuntimeUpdate(
     return failed(`platform: no DSH release feed for ${platform}/${arch}`);
   }
 
-  const root = runtimeRootFor(paseoHome);
+  const dataDir = request.dataDir ?? join(paseoHome, "plugin-data", PLUGIN_ID);
+  const root = runtimeRootForDataDir(dataDir);
   let lockAcquired = false;
   let stagingDir: string | undefined;
   try {
@@ -734,8 +749,10 @@ export async function performRuntimeUpdate(
 /** Swap the validated `current` and `previous` pointers for rollback. */
 export async function rollbackManagedRuntime(
   paseoHome: string,
+  dataDir?: string,
 ): Promise<{ current: string; previous: string }> {
-  const root = runtimeRootFor(paseoHome);
+  const root =
+    dataDir === undefined ? runtimeRootFor(paseoHome) : runtimeRootForDataDir(dataDir);
   const current = getManagedRuntime(root, "current");
   if (current.status !== "valid") {
     throw new Error(`current managed runtime is not valid: ${current.reason}`);

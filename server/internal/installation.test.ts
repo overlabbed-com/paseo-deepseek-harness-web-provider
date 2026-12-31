@@ -356,6 +356,7 @@ describe("installation contract: inspect", () => {
     const installation = createDshInstallation({
       exec,
       launcherPath: "/x/launcher.sh",
+      dataDir: "/tmp/plugin-data",
       inspectTimeoutMs: 4321,
     });
     const controller = new AbortController();
@@ -372,7 +373,10 @@ describe("installation contract: inspect", () => {
       command: "/x/launcher.sh",
       args: ["--profile", "web", "--version"],
       options: {
-        env: { DSH_APP_BUNDLE: "/tmp/App.app" },
+        env: {
+          DSH_APP_BUNDLE: "/tmp/App.app",
+          DSH_WEB_PLUGIN_DATA_DIR: "/tmp/plugin-data",
+        },
         signal: controller.signal,
         timeout: 4321,
       },
@@ -701,6 +705,26 @@ describe("installation contract: checkForUpdates", () => {
     });
     expect(result).toEqual({ status: "current" });
     expect(f.calls).toHaveLength(1);
+  });
+
+  it("resolves the active managed runtime from Paseo's explicit plugin data directory", async () => {
+    const f = fixture({ appBundlePath: "/nonexistent/DeepSeek Harness.app" });
+    const dataDir = join(f.dir, "explicit-data");
+    const runtimeRoot = join(dataDir, "runtimes");
+    const version = "0.4.0-alpha.1";
+    const bundle = join(runtimeRoot, version, "DeepSeek Harness.app");
+    mkdirSync(join(bundle, "Contents", "Resources"), { recursive: true });
+    writeFileSync(join(bundle, "Contents", "Info.plist"), "<plist/>", "utf8");
+    writeFileSync(join(bundle, "Contents", "Resources", "app.asar"), "asar", "utf8");
+    mkdirSync(runtimeRoot, { recursive: true });
+    writeFileSync(join(runtimeRoot, "current"), `${version}\n`, "utf8");
+    const installation = createDshInstallation({ ...f.deps, dataDir });
+    const result = await installation.checkForUpdates?.({
+      launch: f.launch,
+      installedVersion: version,
+      signal: new AbortController().signal,
+    });
+    expect(result).toEqual({ status: "current" });
   });
 });
 

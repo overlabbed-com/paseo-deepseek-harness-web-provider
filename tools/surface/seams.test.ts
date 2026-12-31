@@ -24,6 +24,8 @@ describe("scanSeams", () => {
         "    break;",
         "  case 'plan/mode':",
         "    break;",
+        "  case 'agent-preset/selected':",
+        "    break;",
         "}",
         "if (result.error.code === 'gateway/method-unavailable') return;",
         "const type = 'text/plain';",
@@ -52,7 +54,11 @@ describe("scanSeams", () => {
   });
 
   it("classifies case labels as events", () => {
-    expect(Object.keys(seams.events).sort()).toEqual(["goal/change", "plan/mode"]);
+    expect(Object.keys(seams.events).sort()).toEqual([
+      "agent-preset/selected",
+      "goal/change",
+      "plan/mode",
+    ]);
   });
 
   it("keeps dynamic dispatch and error codes as references, never as methods", () => {

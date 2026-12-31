@@ -16,8 +16,13 @@ side is this document.
 | Surface | Direction | Count | Defined by |
 | --- | --- | --- | --- |
 | Paseo → provider | Paseo calls in | 31 verbs | Paseo for 13, this provider for 18 |
-| provider → DSH | the provider calls out | 41 wire routes | DSH's descriptor table + the internal gateway events |
+| provider → DSH | the provider calls out | 41 wire routes, 27 observed event labels | DSH's descriptor table + the internal gateway events |
 | provider → Paseo | the provider pushes back | events and frames | this provider |
+
+The current contract was measured against Paseo 0.23.2 / `@getpaseo/plugin`
+0.23.2 and DSH 0.4.1-alpha.1. The latest DSH snapshot and diff report are
+`surface/surface-0.4.1-alpha.1.json` and
+`surface/report-0.4.1-alpha.1.md`.
 
 ## Surface 1 — the 31 verbs Paseo sends
 
@@ -74,6 +79,38 @@ one where it enters `dispatch()`, so a malformed payload fails with the verb and
 the field named. The declaration and its conformance tests live in
 `server/internal/inbound.ts`.
 
+### Paseo plugin SDK seams around the verbs
+
+The 13 provider inputs did not change in Paseo 0.23.2. The provider now uses the
+newer surrounding seams too:
+
+- **Provider instances** (`server/internal/instances.ts`) — three settings on a
+  configured copy of the provider: an existing DSH home, a default profile, and
+  the outward-row isolation default. The launch environment carries `DSH_HOME`
+  and the provider-private `PASEO_DSH_PROFILE` / `PASEO_DSH_ISOLATE`. A custom
+  home also removes the daemon's ambient `DEEPSEEK_API_KEY` unless the
+  instance's explicit environment sets it. No managed DSH home, no cleanup, no
+  sign-in command: DSH homes and their credentials remain the user's.
+- **Plugin data directory** (`server.dataDir`) — Paseo's explicit directory
+  now feeds the runtime store, usage logs, served-commit file and stable
+  launcher. The provider adds `DSH_WEB_PLUGIN_DATA_DIR` to the host and
+  version-probe environments; the tracked launcher prefers it for the managed
+  runtime store and falls back to the `PASEO_HOME` convention. The launcher
+  tests execute the script against an explicit data directory that differs from
+  `PASEO_HOME`, and the path helpers are tested against the convention.
+- **Session controls** — `session.config` publishes `controls` plus committed
+  `providerOptions` (Plan toggle, Agent teams select, Permissions select with
+  descriptions). The deprecated incoming `settings` alias is still accepted;
+  the provider no longer emits it.
+- **Risk acknowledgement** — a confirmation-gated permission preset is selected
+  through Paseo's native agent permission request (`kind: "mode"`). The
+  provider waits for the answer and applies DSH's `permissionPresets/set` only
+  after Allow. Section 3 covers the result.
+
+Deliberately not adopted: Paseo's access/authentication hooks, blocking
+lifecycle hooks, caller account/origin context, and the new client markdown and
+code-block renderers. None of them has a consumer in this bridge.
+
 ## Surface 2 — the 41 seams the provider sends to DSH
 
 Thirty-three are request and response, opened with `wire.call`. Eight are
@@ -109,6 +146,46 @@ matches `$`-prefixed route names too, so both are in `provider-seams.json`
 (41 methods: 39 DSH methods plus these two internal routes) and a rename of
 either is flagged like any other seam.
 
+DSH 0.4.0-alpha.2 migration (captured by the newly committed
+`surface/surface-0.4.0-alpha.2.json` and `surface/report-0.4.0-alpha.2.md`):
+`session/search` was removed and replaced by the streaming
+`session/searchStream`. The provider now opens that stream, collects its
+`matches` batches through the `done` frame, and falls back to title matching
+when the host reports no index, lacks the method, or the stream fails or times
+out. The old unary call is gone from the seam inventory.
+
+DSH 0.4.1-alpha.1 adoption: no new request/response or stream route is needed,
+so the 41-route count is unchanged. The changed seams are handled here:
+
+- `permissionPresets/catalog` now marks some presets `requiresConfirmation`
+  (DSH flags `auto`; its own UI also protects `danger-full-access`). The
+  provider gates those preselections and the known built-ins behind Paseo's
+  permission prompt before calling `permissionPresets/set`.
+- `session/prompt` reports an optional `admitted` receipt. The provider records
+  it diagnostically; Paseo's provider contract has no queued-prompt result and
+  the turn-id mapping is unchanged.
+- `agentPresets/list` now returns offered `presets` plus `unavailable`,
+  `legacyIds` and `legacyEnabled`. The provider reads the hidden/effective
+  metadata for recorded legacy ids. `agentPresets/label` names the effective
+  preset, and the `agent-preset/selected` session event updates the reported
+  mode when the host changes it outside Paseo. Built-in labels follow DSH
+  0.4.1 (Legacy mode, Chat mode, Agent Mode, Minimal mode).
+- `agentPresets/list`'s generated result schema is empty in 0.4.1 while its
+  `typeSymbol` is unchanged and its runtime still returns the roster. The
+  surface differ records that as a reflection gap, not a breaking change.
+- DSH 0.4.1 records permission changes as `permission/preset`, `sandbox/mode`
+  and `approval/policy` events; the host folds them into the existing
+  `permissions` projection, which the provider already adopts from the follow
+  snapshot and projection stream. The provider does not need to project the
+  three raw events separately.
+- `workspace/create|updateEnvironment|checkResources` gained installation
+  directory flags, and account notifications moved to a new package. The
+  provider calls none of those routes.
+
+The seam scanner now allows a hyphen in the first path segment, so
+`agent-preset/selected` and `user-questions/request` appear in the inventory
+instead of being dropped by the identifier shape.
+
 ### One seam is a deliberate fallback
 
 `session/modelCatalog` is called only after `models/catalog` fails, and the call
@@ -124,6 +201,17 @@ Events are emitted through `emit()`. Stream frames are consumed through
 surface has no external contract document. Its shape comes from the Paseo
 event types. That is why a release which renamed the action-card identity inside
 a *frame* broke card buttons without changing any verb on Surface 1.
+
+The two newer outbound shapes are the session controls (`controls` plus
+`providerOptions`, described above) and the provider-owned permission request
+used for a risk acknowledgement. The request is an agent-level
+`session.permission` event with `kind: "mode"`, a title/description carrying the
+DSH warning, and allow/cancel actions. Its answer arrives as
+`session.permission`, resolves the waiting configure before any DSH write, and
+is followed by `session.permission_resolved`. A stored gated permission on
+open is skipped with a warning notice, a prompt carrying
+`clearPendingPermissions` cancels the pending acknowledgement, and session
+close cancels it without applying.
 
 ## Re-deriving the numbers
 
@@ -145,6 +233,9 @@ grep -rhoE 'wire\.open\(\s*"[^"]+"' server/ --include="*.ts" | grep -v '\.test\.
 
 # Surface 2 — the machine baseline the seam gate reads
 node -e 'console.log(Object.keys(require("./provider-seams.json").methods).length)'
+
+# Surface 2 — session events the provider consumes, and other DSH references
+node -e 'const s=require("./provider-seams.json"); console.log(Object.keys(s.events).length, Object.keys(s.references).length)'
 ```
 
 The two transport greps are line-based and miss a call whose method name sits on

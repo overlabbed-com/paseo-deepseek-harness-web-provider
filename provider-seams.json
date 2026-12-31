@@ -92,7 +92,7 @@
     "session/resumeQueue": [
       "internal/session.ts"
     ],
-    "session/search": [
+    "session/searchStream": [
       "provider.ts"
     ],
     "session/selectModel": [
@@ -128,6 +128,9 @@
     ]
   },
   "events": {
+    "agent-preset/selected": [
+      "internal/session.ts"
+    ],
     "assistant/attempt": [
       "internal/folds/session-stats.ts",
       "internal/session.ts"
@@ -293,6 +296,9 @@
     ],
     "terminal/shells": [
       "provider.ts"
+    ],
+    "user-questions/request": [
+      "internal/session.ts"
     ],
     "workspace/archiveSession": [
       "provider.ts"

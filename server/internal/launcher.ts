@@ -31,12 +31,16 @@ const PLUGIN_ID = "dsh-web-provider";
  * Falls back to `dsh` on PATH when no script can be resolved — a tree deployed
  * without it, or a host that has no app bundle.
  */
-export function launcherCommand(): string {
-  return launcherCommandFor(pluginDirectory(), paseoHome());
+export function launcherCommand(dataDir?: string, base = paseoHome()): string {
+  return launcherCommandFor(pluginDirectory(base), base, dataDir);
 }
 
 /** The testable form: `dir` undefined means no config entry was found. */
-export function launcherCommandFor(dir: string | undefined, base: string): string {
+export function launcherCommandFor(
+  dir: string | undefined,
+  base: string,
+  dataDir?: string,
+): string {
   if (dir === undefined) return "dsh";
   const direct = join(dir, "scripts", "dsh-web-host.sh");
   const directUsable = existsSync(direct);
@@ -46,7 +50,7 @@ export function launcherCommandFor(dir: string | undefined, base: string): strin
     return directUsable ? direct : "dsh";
   }
   // Managed checkout: prefer the stable stub when it has been installed.
-  const stable = stableLauncherPath(base);
+  const stable = stableLauncherPath(base, dataDir);
   if (existsSync(stable)) return stable;
   return directUsable ? direct : "dsh";
 }
@@ -56,10 +60,13 @@ export function launcherCommandFor(dir: string | undefined, base: string): strin
  * the stable launcher stub before the provider registers its command. Best
  * effort — a stub that cannot be written leaves the lookup on its old path.
  */
-export function installStableLauncher(base: string = paseoHome()): string | undefined {
+export function installStableLauncher(
+  base: string = paseoHome(),
+  dataDir?: string,
+): string | undefined {
   const dir = pluginDirectory(base);
   if (dir === undefined || !isManagedCheckout(dir, base)) return undefined;
-  return ensureStableLauncher(base);
+  return ensureStableLauncher(base, dataDir);
 }
 
 /** True when `dir` lies inside the daemon's managed plugin root for this plugin. */
@@ -69,16 +76,19 @@ export function isManagedCheckout(dir: string, base: string = paseoHome()): bool
 }
 
 /** Where the stable launcher stub lives: under plugin-data, which updates never touch. */
-export function stableLauncherPath(base: string = paseoHome()): string {
-  return join(base, "plugin-data", PLUGIN_ID, "bin", "dsh-web-host.sh");
+export function stableLauncherPath(base: string = paseoHome(), dataDir?: string): string {
+  return join(dataDir ?? join(base, "plugin-data", PLUGIN_ID), "bin", "dsh-web-host.sh");
 }
 
 /**
  * Writes the stable launcher stub when it is missing or changed, and returns
  * its path. Undefined when the file cannot be written: the caller falls back.
  */
-export function ensureStableLauncher(base: string = paseoHome()): string | undefined {
-  const file = stableLauncherPath(base);
+export function ensureStableLauncher(
+  base: string = paseoHome(),
+  dataDir?: string,
+): string | undefined {
+  const file = stableLauncherPath(base, dataDir);
   try {
     let current: string | undefined;
     try {

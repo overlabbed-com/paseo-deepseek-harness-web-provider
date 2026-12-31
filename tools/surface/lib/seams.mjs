@@ -20,7 +20,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 // `$`-prefixed gateway routes: `$events` has no slash, `$events/result` does.
-const METHOD_SHAPE = /^(?:\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+)$/;
+const METHOD_SHAPE = /^(?:\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)+)$/;
 const MIME = /^(?:text|image|application|audio|video|multipart|message|font|model|chemical)\/[\w.+-]+$/;
 
 function add(map, name, file) {
@@ -46,7 +46,7 @@ export function scanSeams(sources) {
     for (const m of content.matchAll(/\bcase\s+["']([^"']+)["']\s*:/g)) {
       if (METHOD_SHAPE.test(m[1]) && !MIME.test(m[1])) add(events, m[1], file);
     }
-    for (const m of content.matchAll(/["'](\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w]*(?:\/[a-zA-Z][\w-]+)+)["']/g)) {
+    for (const m of content.matchAll(/["'](\$[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)*|[a-zA-Z][\w-]*(?:\/[a-zA-Z][\w-]+)+)["']/g)) {
       const name = m[1];
       if (MIME.test(name)) continue;
       if (methods[name]?.includes(file) || events[name]?.includes(file)) continue;

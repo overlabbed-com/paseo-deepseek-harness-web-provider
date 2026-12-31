@@ -354,11 +354,19 @@ describe("Session reconnect replay (findings 3-6)", () => {
       changes: [{ key: "permissions", val: { currentValue: "read-only" } }],
     });
     const config = events.findLast((event) => event.type === "session.config");
-    const settings = (config?.config as { settings?: Array<{ id?: string; value?: unknown }> })
-      ?.settings;
-    expect(settings?.find((setting) => setting.id === "permission_preset")?.value).toBe(
-      "read-only",
-    );
+    const state = config?.config as {
+      providerOptions?: Record<string, unknown>;
+      controls?: Array<{
+        key?: string;
+        choices?: Array<{ value?: string }>;
+      }>;
+    };
+    expect(state?.providerOptions?.permission_preset).toBe("read-only");
+    expect(
+      state?.controls
+        ?.find((control) => control.key === "permission_preset")
+        ?.choices?.map((choice) => choice.value),
+    ).toContain("read-only");
   });
 
   it("buffers live frames until the resumed snapshot has been replayed (finding 6)", async () => {

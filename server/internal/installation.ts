@@ -21,6 +21,7 @@ import {
   type FetchLike,
 } from "./dsh-feed.js";
 import { launcherCommand } from "./launcher.js";
+import { withPluginDataDir } from "./version.js";
 import {
   DEFAULT_APP_BUNDLE,
   bundleHasAsar,
@@ -56,6 +57,7 @@ function runtimeDependencies(overrides: InstallationOverrides | undefined): Runt
   if (overrides.home !== undefined) deps.home = overrides.home;
   if (overrides.env !== undefined) deps.env = overrides.env;
   if (overrides.paseoHome !== undefined) deps.paseoHome = overrides.paseoHome;
+  if (overrides.dataDir !== undefined) deps.dataDir = overrides.dataDir;
   if (overrides.settingsPath !== undefined) deps.settingsPath = overrides.settingsPath;
   if (overrides.appBundlePath !== undefined) deps.appBundlePath = overrides.appBundlePath;
   if (overrides.launcherPath !== undefined) deps.launcherPath = overrides.launcherPath;
@@ -83,7 +85,10 @@ export function createDshInstallation(overrides: InstallationOverrides = {}): Pr
   const home = overrides.home ?? homedir();
   const env = overrides.env ?? process.env;
   const paseoHome = overrides.paseoHome ?? env.PASEO_HOME ?? join(home, ".paseo");
-  const launcherPath = overrides.launcherPath ?? launcherCommand();
+  const dataDir = overrides.dataDir ?? join(paseoHome, "plugin-data", "dsh-web-provider");
+  const launcherPath =
+    overrides.launcherPath ??
+    (overrides.dataDir === undefined ? launcherCommand() : launcherCommand(dataDir));
   const appBundlePath = overrides.appBundlePath ?? DEFAULT_APP_BUNDLE;
   const inspectTimeoutMs = overrides.inspectTimeoutMs ?? INSPECT_TIMEOUT_MS;
   const feedTimeoutMs = overrides.feedTimeoutMs ?? FEED_TIMEOUT_MS;
@@ -104,7 +109,7 @@ export function createDshInstallation(overrides: InstallationOverrides = {}): Pr
     let stdout: string;
     try {
       const result = await exec(launch.command, [...launch.args, "--version"], {
-        env: launch.env,
+        env: withPluginDataDir(launch.env, dataDir),
         signal: context.signal,
         timeout: inspectTimeoutMs,
       });
@@ -140,7 +145,7 @@ export function createDshInstallation(overrides: InstallationOverrides = {}): Pr
           "The DSH release feed covers DSH Desktop app-bundle launches only; the configured launch is not the provider launcher.",
       };
     }
-    const active = resolveActiveBundle(launch, paseoHome, appBundlePath);
+    const active = resolveActiveBundle(launch, paseoHome, appBundlePath, dataDir);
     if (!bundleHasAsar(active.bundlePath)) {
       return {
         status: "unknown",
@@ -200,7 +205,16 @@ export function createDshInstallation(overrides: InstallationOverrides = {}): Pr
   async function update(context: ProviderUpdateContext): Promise<ProviderUpdateResult> {
     const request: RuntimeUpdateRequest = {
       ...runtimeDependencies(overrides),
-      ...(context.launch === undefined ? {} : { launch: context.launch }),
+      dataDir,
+      launcherPath,
+      ...(context.launch === undefined
+        ? {}
+        : {
+            launch: {
+              ...context.launch,
+              env: withPluginDataDir(context.launch.env, dataDir),
+            },
+          }),
       signal: context.signal,
       report: context.report,
     };

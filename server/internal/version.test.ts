@@ -126,4 +126,11 @@ describe("logProviderCode + writeServedCommitFile", () => {
     }
     expect(lines).toEqual(["[dsh-web] provider code: unknown"]);
   });
+
+  it("writes the identity file into an explicit Paseo plugin data directory", async () => {
+    const home = await tempHome();
+    const dataDir = join(home, "explicit", "dsh-web-provider");
+    await writeServedCommitFile("provider line", home, dataDir);
+    expect(await readFile(join(dataDir, "served-commit.txt"), "utf8")).toBe("provider line\n");
+  });
 });

@@ -25,6 +25,10 @@ import {
 import { DshHost } from "./internal/host.js";
 import { assertInbound, inboundContractReport } from "./internal/inbound.js";
 import { createDshInstallation } from "./internal/installation.js";
+import {
+  createDshInstanceHooks,
+  instanceDefaultsFromEnv,
+} from "./internal/instances.js";
 import { launcherCommand } from "./internal/launcher.js";
 import { scheduleWirePayload, summarizeScheduleCatalog } from "./internal/schedules.js";
 import { Session, persistenceSchema, type SubagentEntry } from "./internal/session.js";
@@ -36,6 +40,7 @@ import {
 } from "./internal/terminal-bridge.js";
 import { clearTerminalAttaches, dropTerminalAttachesForAgent } from "./terminal-panel.js";
 import { usageLogWriter } from "./internal/usage-log.js";
+import { withPluginDataDir } from "./internal/version.js";
 import { DshError, type DshResult, type DshWire, type StreamHandle } from "./internal/wire.js";
 
 /**
@@ -190,7 +195,7 @@ interface ScheduleVerbInput {
   request?: unknown;
 }
 
-export function createDshWebProvider(): ProviderRegistration {
+export function createDshWebProvider(options: { dataDir?: string } = {}): ProviderRegistration {
   return {
     // Dev split (2026-11-07) reserved "dsh-web-dev" for a separate dev install,
     // but this path IS the production install: config.json's plugins entry and
@@ -204,8 +209,11 @@ export function createDshWebProvider(): ProviderRegistration {
     // The tracked launcher boots the host on the harness's own Node with a
     // 10 GB heap ceiling; the vendor `dsh` CLI is Electron-as-node, capped at
     // 4192 MB, which aborted the shared host and every attached session.
-    command: [launcherCommand()],
-    installation: createDshInstallation(),
+    command: [launcherCommand(options.dataDir)],
+    instance: createDshInstanceHooks(),
+    installation: createDshInstallation({
+      ...(options.dataDir === undefined ? {} : { dataDir: options.dataDir }),
+    }),
     description:
       "DeepSeek Harness over a local dsh web host — native /goal, /plan and the host's command list",
     async getCatalogCacheKey({ launch }) {
@@ -224,7 +232,7 @@ export function createDshWebProvider(): ProviderRegistration {
         };
       }
       try {
-        await runVersion(launch);
+        await runVersion(launch, options.dataDir);
         return { available: true };
       } catch (error) {
         return {
@@ -239,7 +247,7 @@ export function createDshWebProvider(): ProviderRegistration {
       }
       if (!request.launch) throw new DshError("The daemon must supply the DSH launch", "NO_LAUNCH");
       const negotiated = negotiateProviderCapabilities(request.capabilities, CAPABILITIES);
-      return createConnection(request.launch, negotiated);
+      return createConnection(request.launch, negotiated, options.dataDir);
     },
   };
 }
@@ -371,13 +379,24 @@ function releaseSharedHost(entry: SharedHost): Promise<void> {
 function createConnection(
   launch: ProviderLaunch,
   negotiated: readonly string[],
+  dataDir?: string,
 ): ProviderConnection {
   const sessions = new Map<string, Session>();
-  // Per-turn usage rows for the Flowly dsh-web parser; PASEO_HOME selects the
-  // daemon home, defaulting to the standard one.
+  // Per-turn usage rows for the Flowly dsh-web parser. Paseo's explicit data
+  // directory wins; the PASEO_HOME convention remains the fallback.
   const paseoHome = process.env.PASEO_HOME ?? join(homedir(), ".paseo");
-  const usageDir = join(paseoHome, "plugin-data", "dsh-web-provider", "usage");
+  const usageDir = join(
+    dataDir ?? join(paseoHome, "plugin-data", "dsh-web-provider"),
+    "usage",
+  );
   const usageLog = usageLogWriter(usageDir);
+  // Paseo 0.23.2 instances carry the parity profile/isolation defaults in the
+  // launch environment. Session providerOptions merge over them below.
+  const instanceDefaults = instanceDefaultsFromEnv(launch.env);
+  const instanceOptions: DshWebOptions = {
+    ...(instanceDefaults.profile === undefined ? {} : { profile: instanceDefaults.profile }),
+    ...(instanceDefaults.isolate === undefined ? {} : { isolate: instanceDefaults.isolate }),
+  };
   const listeners = new Set<(event: ProviderEvent) => void>();
   let closed = false;
   let host: DshHost | undefined;
@@ -385,10 +404,13 @@ function createConnection(
   let hostIdentity: string | undefined;
   let hostLease: SharedHost | undefined;
   let catalog: CatalogValue | null = null;
+  let catalogRead: Promise<CatalogValue | null> | undefined;
   /** Host-level operations (catalog, sessions, schedule.*, terminal.*) stay in order with each other. */
   let hostQueue = Promise.resolve();
   /** Per-session chains: one session's slow call must never block another session. */
   const sessionQueues = new Map<string, Promise<void>>();
+  /** Configure requests queued or running per session, for deferred permission clears. */
+  const queuedConfigures = new Map<string, number>();
   /**
    * S-04: the connection-level optional endpoints (probed when the catalog
    * loads). Same collected inventory as the session-level one: no optional
@@ -497,6 +519,15 @@ function createConnection(
   }
 
   /**
+   * Host-level calls must reuse the running host. A fresh host starts with the
+   * provider instance's defaults, never with an optionless launch that would
+   * disagree with a host started with --patch or a custom profile.
+   */
+  async function ensureLiveHost(): Promise<DshHost> {
+    return host !== undefined && host.alive ? host : await ensureHost(instanceOptions);
+  }
+
+  /**
    * PC-17: drift is visible, not discovered. One line at host start states the
    * inbound contract this provider asserts, so a Paseo release that renames a
    * verb or a field arrives as this line rather than as a half-working feature
@@ -534,8 +565,32 @@ function createConnection(
           "PROFILE_LOCKED",
         );
       }
+      // A provider-option open is about to replace the warm host. Let its
+      // in-flight catalog read finish first: releasing the host aborts the
+      // wire call, and the snapshot manager turns an aborted read into a
+      // successful empty catalog that stays cached until a manual refresh.
+      // The read normally takes a few hundred milliseconds; bound the wait so
+      // a wedged host cannot delay session creation for the wire timeout.
+      const read = catalogRead;
+      if (read !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            read.then(
+              () => undefined,
+              () => undefined,
+            ),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 5_000);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
       detachEvents();
       catalog = null;
+      catalogRead = undefined;
       const previousLease = hostLease;
       host = undefined;
       hostProfile = undefined;
@@ -548,7 +603,7 @@ function createConnection(
       try {
         const started = await DshHost.start({
           command: [launch.command, ...launch.args],
-          env: launch.env,
+          env: withPluginDataDir(launch.env, dataDir),
           profile,
           patches: isolation.patches,
         });
@@ -584,6 +639,7 @@ function createConnection(
       hostIdentity = undefined;
       hostLease = undefined;
       catalog = null;
+      catalogRead = undefined;
       for (const session of sessions.values()) {
         session.hostFailed("The dsh web host exited");
       }
@@ -799,23 +855,35 @@ function createConnection(
 
   async function loadCatalog(target: DshHost): Promise<CatalogValue | null> {
     if (catalog !== null) return catalog;
-    const result = await readCatalog(target);
-    if (!result.ok) return null;
-    const value = catalogFromHost(result.value);
-    if (value === null) return null;
-    // The agent presets are the provider's modes, and the create screen reads
-    // them from this catalog — not only from a session's config.
-    const presets = await presetsOfHost(target.wire);
-    if (presets.length > 0) {
-      const { modes, mode } = modesFromPresets(presets, undefined);
-      value.catalog = {
-        ...value.catalog,
-        modes,
-        ...(mode === undefined ? {} : { defaultMode: mode }),
-      };
+    if (catalogRead !== undefined) return catalogRead;
+    const read = (async (): Promise<CatalogValue | null> => {
+      const result = await readCatalog(target);
+      if (!result.ok) throw new DshError(result.error.message, result.error.code);
+      const value = catalogFromHost(result.value);
+      if (value === null) return null;
+      // The agent presets are the provider's modes, and the create screen reads
+      // them from this catalog — not only from a session's config.
+      const presets = await presetsOfHost(target.wire);
+      if (presets.length > 0) {
+        const { modes, mode } = modesFromPresets(presets, undefined);
+        value.catalog = {
+          ...value.catalog,
+          modes,
+          ...(mode === undefined ? {} : { defaultMode: mode }),
+        };
+      }
+      // A read that finishes after its host was replaced belongs to the old
+      // host. Return it to its own caller, but never install it as the
+      // replacement host's catalog.
+      if (host === target && host.alive) catalog = value;
+      return value;
+    })();
+    catalogRead = read;
+    try {
+      return await read;
+    } finally {
+      if (catalogRead === read) catalogRead = undefined;
     }
-    catalog = value;
-    return catalog;
   }
 
   async function presetsOfHost(wire: DshWire): Promise<PresetEntry[]> {
@@ -837,15 +905,20 @@ function createConnection(
         // A catalog request carries no provider options. When this connection
         // already runs a host for open sessions (after a plugin reload Paseo
         // can reopen sessions before its catalog warm), use that host:
-        // ensureHost({}) would hash an optionless launch, disagree with the
-        // running host and refuse with PROFILE_LOCKED, leaving the provider
-        // snapshot empty (no modes, no models) and new-agent creation blocked.
-        const started = host !== undefined && host.alive ? host : await ensureHost({});
+        // A fresh host uses the instance defaults; an existing host is reused
+        // even when its session-specific options differ.
+        const started = await ensureLiveHost();
         const value = await loadCatalog(started);
+        if (value === null) {
+          throw new DshError(
+            "The DSH model catalog is empty or unavailable",
+            "CATALOG_UNAVAILABLE",
+          );
+        }
         emit({
           type: "catalog",
           requestId: input.requestId,
-          catalog: value?.catalog ?? emptyCatalog(),
+          catalog: value.catalog,
         });
         return;
       }
@@ -861,7 +934,7 @@ function createConnection(
         console.log(
           `[dsh-web] session.open ${input.sessionId.slice(0, 8)} model=${input.config.model ?? "none"} thinking=${input.config.thinkingOption ?? "none"}`,
         );
-        const options = optionsOf(input.config);
+        const options = optionsOf(input.config, instanceOptions);
         const started = await ensureHost(options);
         const value = await loadCatalog(started);
         // PC-05/D-05: one DSH child per `subagent/catalog` event (or snapshot
@@ -979,8 +1052,17 @@ function createConnection(
         await sessionOf(input.sessionId).prompt(input.prompt);
         return;
       case "session.configure":
-        await sessionOf(input.sessionId).configure(input.changes);
-        emit({ type: "request.completed", requestId: input.requestId });
+        try {
+          await sessionOf(input.sessionId).configure(input.changes);
+          emit({ type: "request.completed", requestId: input.requestId });
+        } finally {
+          const remaining = (queuedConfigures.get(input.sessionId) ?? 0) - 1;
+          if (remaining > 0) queuedConfigures.set(input.sessionId, remaining);
+          else {
+            queuedConfigures.delete(input.sessionId);
+            sessions.get(input.sessionId)?.clearDeferredAcknowledgement();
+          }
+        }
         return;
       case "session.permission":
         await sessionOf(input.sessionId).answerPermission(input.permissionId, input.response);
@@ -1008,7 +1090,7 @@ function createConnection(
         // visible row (archived ones included — measured live 2026-11-17), so
         // the workspace archive set is read fresh per request from the
         // workspace/follow baseline and the rows are filtered here.
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const listed = await started.wire.call("session/list", { _request: {} });
         if (!listed.ok) throw new DshError(listed.error.message, listed.error.code);
         const rows = (
@@ -1051,7 +1133,7 @@ function createConnection(
         // wire's refusals (workspace/session-active, session/not-found) are
         // rethrown, so Paseo sees request.failed instead of a pretend success.
         const sessionId = persistenceSchema.parse(input.persistence).data.sessionId;
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const result = await started.wire.call(
           input.type === "session.archive"
             ? "workspace/archiveSession"
@@ -1071,7 +1153,7 @@ function createConnection(
         return;
       }
       case "request.cancel": {
-        // SDK 0.22.4 declares this verb; the provider does not advertise the
+        // SDK 0.23.2 declares this verb; the provider does not advertise the
         // `request.cancel` capability, so Paseo does not send it. If one
         // arrives anyway, Paseo already stopped waiting and ignores late
         // events for the request; there is no tracked work to abort here.
@@ -1091,7 +1173,7 @@ function createConnection(
         // no schedule surface yet, so the daemon cannot send these today; the
         // provider accepts them so the verbs exist the moment its union grows.
         assertInbound(input);
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         const method = input.type.replace(".", "/");
         const result = await started.wire.call(
           method,
@@ -1118,7 +1200,7 @@ function createConnection(
         // D-04: the Session-level terminal surface, provider-side like the
         // schedule.* verbs (Paseo's union cannot send them yet).
         assertInbound(input);
-        const started = await ensureHost({});
+        const started = await ensureLiveHost();
         await dispatchTerminal(started, input as TerminalVerbInput);
         return;
       }
@@ -1298,7 +1380,7 @@ function createConnection(
   // provider while a host boots.
   void (async () => {
     try {
-      const started = await ensureHost({});
+      const started = await ensureHost(instanceOptions);
       await loadCatalog(started);
     } catch {
       // The lazy path retries on the next catalog request.
@@ -1376,6 +1458,26 @@ function createConnection(
       if (!input.type.startsWith("schedule.") && !input.type.startsWith("terminal.")) {
         requireProviderCapabilities(negotiated, input);
       }
+      // A steering prompt can supersede pending approvals. Cancel a waiting
+      // permission-preset acknowledgement before queueing, so the configure
+      // request it holds can settle and the prompt can run.
+      if (
+        input.type === "session.prompt" &&
+        input.prompt.clearPendingPermissions === true
+      ) {
+        const target = sessions.get(input.sessionId);
+        if ((queuedConfigures.get(input.sessionId) ?? 0) > 0) {
+          target?.requestClearPendingPermissions();
+        } else {
+          target?.cancelPendingAcknowledgements();
+        }
+      }
+      if (input.type === "session.configure") {
+        queuedConfigures.set(
+          input.sessionId,
+          (queuedConfigures.get(input.sessionId) ?? 0) + 1,
+        );
+      }
       // Control verbs must never wait behind a slow read, prompt admission or
       // another session: Stop and permission answers have to arrive while the
       // host or another request is busy.
@@ -1443,11 +1545,17 @@ function createConnection(
   };
 }
 
-function optionsOf(config: ProviderSessionConfig): DshWebOptions {
+function optionsOf(
+  config: ProviderSessionConfig,
+  defaults: DshWebOptions = {},
+): DshWebOptions {
   const raw = config.providerOptions;
-  if (raw === undefined || typeof raw !== "object" || raw === null) return {};
+  if (raw === undefined || typeof raw !== "object" || raw === null) {
+    return { ...defaults };
+  }
   const value = raw as Record<string, unknown>;
   return {
+    ...defaults,
     ...(typeof value.profile === "string" && value.profile !== ""
       ? { profile: value.profile }
       : {}),
@@ -1535,10 +1643,78 @@ async function archivedSessionIds(wire: DshWire): Promise<Set<string>> {
 }
 
 /**
- * PC-01 query path: DSH session/search matches message content (20-result
- * cap). The default web deployment disables it (measured live 2026-11-17:
- * "session-query index with openAt never"), so a refused search degrades to a
- * title-substring filter over the listed rows — loudly, on every failure.
+ * DSH 0.4.0-alpha.2 replaced the unary `session/search` with this stream:
+ * `matches` batches followed by one `done` frame. Collect the batches, and
+ * fall back to a title-substring filter when the host has no search index
+ * (`available: false`), lacks the method, or cannot finish the stream.
+ */
+function streamSearchMatches(
+  wire: DshWire,
+  query: string,
+  timeoutMs = 10_000,
+): Promise<{
+  available: boolean;
+  items: Array<{ sessionId: string; snippet?: string }>;
+}> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let handle: StreamHandle | undefined;
+    let available = false;
+    let sawDone = false;
+    const items: Array<{ sessionId: string; snippet?: string }> = [];
+    const finish = (error?: DshError): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      handle?.cancel();
+      if (error !== undefined) reject(error);
+      else if (!sawDone) {
+        reject(new DshError("session/searchStream ended without a done frame", "SEARCH_INCOMPLETE"));
+      } else resolve({ available, items });
+    };
+    const timer = setTimeout(() => {
+      finish(new DshError("session/searchStream did not finish in time", "SEARCH_TIMEOUT"));
+    }, timeoutMs);
+    timer.unref?.();
+    handle = wire.open(
+      "session/searchStream",
+      { request: { query } },
+      {
+        item: (value) => {
+          if (typeof value !== "object" || value === null) return;
+          const frame = value as { type?: unknown; items?: unknown; available?: unknown };
+          if (frame.type === "matches" && Array.isArray(frame.items)) {
+            for (const item of frame.items) {
+              if (typeof item !== "object" || item === null) continue;
+              const hit = item as { sessionId?: unknown; snippet?: unknown };
+              if (typeof hit.sessionId !== "string") continue;
+              items.push({
+                sessionId: hit.sessionId,
+                ...(typeof hit.snippet === "string" ? { snippet: hit.snippet } : {}),
+              });
+            }
+          } else if (frame.type === "done") {
+            sawDone = true;
+            available = frame.available === true;
+            finish();
+          }
+        },
+        end: () => finish(),
+        error: (error) => {
+          finish(new DshError(error.message, error.code));
+        },
+      },
+    );
+    // A very fast host may complete before open() returns the handle.
+    if (settled) handle.cancel();
+  });
+}
+
+/**
+ * PC-01 query path. DSH's `session/searchStream` matches message content; a
+ * host without an index reports `available: false`, and an older host lacks
+ * the method. Both degrade to a title-substring filter over the listed rows —
+ * loudly, on every failure.
  */
 async function searchSummaries(
   wire: DshWire,
@@ -1546,15 +1722,20 @@ async function searchSummaries(
   rows: Array<Record<string, unknown>>,
   query: string,
 ): Promise<ReturnType<typeof summarizeRow>[]> {
-  const search = await wire.call("session/search", { request: { query } });
-  if (search.ok) {
-    const items = (search.value as { items?: Array<{ sessionId?: unknown; snippet?: unknown }> })
-      ?.items;
-    if (!Array.isArray(items)) return summaries;
+  let search: Awaited<ReturnType<typeof streamSearchMatches>>;
+  try {
+    search = await streamSearchMatches(wire, query);
+  } catch (error) {
+    console.warn(
+      `[dsh-web] session/searchStream refused (${asError(error).code ?? "error"}); ` +
+        `falling back to title match: ${asError(error).message}`,
+    );
+    search = { available: false, items: [] };
+  }
+  if (search.available) {
     const byId = new Map(rows.map((row) => [row.sessionId as string, row]));
     const matched: ReturnType<typeof summarizeRow>[] = [];
-    for (const item of items) {
-      if (typeof item.sessionId !== "string") continue;
+    for (const item of search.items) {
       const row = byId.get(item.sessionId);
       if (row === undefined) continue; // archived, cwd-less or unknown: not offered
       matched.push(
@@ -1563,9 +1744,6 @@ async function searchSummaries(
     }
     return matched;
   }
-  console.warn(
-    `[dsh-web] session/search refused (${search.error.code}); falling back to title match: ${search.error.message}`,
-  );
   const needle = query.toLowerCase();
   return summaries.filter(
     (summary) => summary.title !== undefined && summary.title.toLowerCase().includes(needle),
@@ -1583,9 +1761,9 @@ function asError(error: unknown): { message: string; code?: string } {
   return { message: error instanceof Error ? error.message : String(error) };
 }
 
-async function runVersion(launch: ProviderLaunch): Promise<void> {
+async function runVersion(launch: ProviderLaunch, dataDir?: string): Promise<void> {
   await execCommand(launch.command, [...launch.args, "--version"], {
-    env: launch.env,
+    env: withPluginDataDir(launch.env, dataDir),
     timeout: 10_000,
   });
 }

@@ -35,16 +35,19 @@ export const PLAN_SETTING_ID = "plan_mode";
 export const PLAN_MODE_ID = "plan";
 
 /**
- * DSH ships presets without a display name (`standard`, `ptc`, `cordis`,
- * `minimal`); the web UI labels them Standard, PTC, Creator and Minimal. A
- * preset that publishes a name wins over this map, and anything else falls
- * back to its id.
+ * DSH 0.4.1 ships its built-in presets without a display name; its client
+ * locale (`@deepseek-ai/dsh-client-ui-agent-preset`) labels them "Legacy mode"
+ * (`standard`), "Chat mode" (`chat`), "Agent Mode" (`ptc`) and "Minimal mode"
+ * (`minimal`). A roster row that publishes a name wins over this map, and
+ * anything else falls back to its id. `cordis` is a recorded legacy alias the
+ * host resolves to its effective preset (`standard`), so it is not a mode of
+ * its own and has no label here.
  */
 const PRESET_LABELS: Readonly<Record<string, string>> = {
-  standard: "Standard",
-  ptc: "PTC",
-  cordis: "Creator",
-  minimal: "Minimal",
+  standard: "Legacy mode",
+  chat: "Chat mode",
+  ptc: "Agent Mode",
+  minimal: "Minimal mode",
 };
 
 export interface PresetEntry {
@@ -54,47 +57,108 @@ export interface PresetEntry {
   isDefault: boolean;
 }
 
-/** Parse `agentPresets/list`: `{presets:[{id, isDefault, name?, description?, broken?}]}`. */
-export function presetsFromHost(raw: unknown): PresetEntry[] {
-  if (!isRecord(raw)) return [];
-  const list = Array.isArray(raw.presets) ? raw.presets : [];
+/**
+ * `agentPresets/list` as DSH 0.4.1 reports it. `presets` are the offered
+ * entries (broken rows filtered out); `unavailable` is keyed by a recorded
+ * preset id and carries the display metadata for its effective preset (for
+ * example `cordis` → `standard`); `legacyIds` are the presets governed by the
+ * Legacy switch and `legacyEnabled` is that switch. Older hosts send only
+ * `presets`, which normalizes to empty `legacyIds` and `unavailable`.
+ */
+export interface PresetRoster {
+  presets: PresetEntry[];
+  unavailable: Readonly<Record<string, PresetEntry>>;
+  legacyIds: readonly string[];
+  legacyEnabled?: boolean;
+}
+
+/** Parse `agentPresets/list` into the offered presets and its Legacy metadata. */
+export function presetRosterFromHost(raw: unknown): PresetRoster {
+  if (!isRecord(raw)) return { presets: [], unavailable: {}, legacyIds: [] };
   const presets: PresetEntry[] = [];
-  for (const entry of list) {
-    if (!isRecord(entry) || typeof entry.id !== "string" || entry.id === "") continue;
-    // A preset the host itself cannot compose is not offered: selecting it would
-    // fail at the first turn.
-    if (typeof entry.broken === "string" && entry.broken !== "") continue;
-    presets.push({
-      id: entry.id,
-      label:
-        typeof entry.name === "string" && entry.name !== ""
-          ? entry.name
-          : (PRESET_LABELS[entry.id] ?? entry.id),
-      ...(typeof entry.description === "string" && entry.description !== ""
-        ? { description: entry.description }
-        : {}),
-      isDefault: entry.isDefault === true,
-    });
+  if (Array.isArray(raw.presets)) {
+    for (const entry of raw.presets) {
+      const preset = offeredPresetEntry(entry);
+      if (preset !== undefined) presets.push(preset);
+    }
   }
-  return presets;
+  const unavailable: Array<[string, PresetEntry]> = [];
+  if (isRecord(raw.unavailable)) {
+    for (const [recordedId, value] of Object.entries(raw.unavailable)) {
+      if (recordedId === "" || !isRecord(value)) continue;
+      unavailable.push([recordedId, displayPresetEntry(recordedId, value)]);
+    }
+  }
+  const legacyIds: string[] = [];
+  if (Array.isArray(raw.legacyIds)) {
+    for (const id of raw.legacyIds) {
+      if (typeof id === "string" && id !== "") legacyIds.push(id);
+    }
+  }
+  return {
+    presets,
+    unavailable: Object.fromEntries(unavailable),
+    legacyIds,
+    ...(typeof raw.legacyEnabled === "boolean" ? { legacyEnabled: raw.legacyEnabled } : {}),
+  };
+}
+
+/**
+ * The offered presets from `agentPresets/list`, filtering rows the host itself
+ * cannot compose. Kept as the narrow 0.3-era parse; callers that also need the
+ * unavailable map and Legacy switch policy use `presetRosterFromHost`.
+ */
+export function presetsFromHost(raw: unknown): PresetEntry[] {
+  return presetRosterFromHost(raw).presets;
 }
 
 /**
  * Parse `agentPresets/label`'s `{id, name?, description?} | null` into a mode
- * entry. Returns undefined for null/malformed answers; callers fall back to the
- * recorded id as label. The recorded id is always kept as the mode id.
+ * entry. DSH 0.4.1 answers with the display metadata for the Session's
+ * *effective* preset, so a non-empty `raw.id` wins over the recorded id the
+ * caller passed (`cordis` → `standard`). Returns undefined for null/malformed
+ * answers; the recorded id is kept only when the host sends no usable id.
  */
 export function presetLabelFromHost(id: string, raw: unknown): PresetEntry | undefined {
   if (!isRecord(raw)) return undefined;
-  const name = typeof raw.name === "string" && raw.name.trim() !== "" ? raw.name.trim() : id;
-  const description =
-    typeof raw.description === "string" && raw.description.trim() !== ""
-      ? raw.description.trim()
-      : undefined;
+  return displayPresetEntry(id, raw);
+}
+
+/** One offered roster row, or undefined when the host does not offer it. */
+function offeredPresetEntry(entry: unknown): PresetEntry | undefined {
+  if (!isRecord(entry) || typeof entry.id !== "string" || entry.id === "") return undefined;
+  // A preset the host itself cannot compose is not offered: selecting it would
+  // fail at the first turn.
+  if (typeof entry.broken === "string" && entry.broken !== "") return undefined;
   return {
-    id,
-    label: name,
-    ...(description === undefined ? {} : { description }),
+    id: entry.id,
+    label:
+      typeof entry.name === "string" && entry.name !== ""
+        ? entry.name
+        : (PRESET_LABELS[entry.id] ?? entry.id),
+    ...(typeof entry.description === "string" && entry.description !== ""
+      ? { description: entry.description }
+      : {}),
+    isDefault: entry.isDefault === true,
+  };
+}
+
+/**
+ * One preset's display metadata. `raw.id` is the effective preset id when
+ * present (DSH 0.4.1 resolves a legacy recorded id before answering); the
+ * recorded id is the fallback for older hosts and malformed rows. Label
+ * resolution is host name, then DSH 0.4.1's built-in locale name, then the
+ * effective id.
+ */
+function displayPresetEntry(recordedId: string, raw: Record<string, unknown>): PresetEntry {
+  const effectiveId =
+    typeof raw.id === "string" && raw.id.trim() !== "" ? raw.id.trim() : recordedId;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  return {
+    id: effectiveId,
+    label: name !== "" ? name : (PRESET_LABELS[effectiveId] ?? effectiveId),
+    ...(description !== "" ? { description } : {}),
     isDefault: false,
   };
 }
