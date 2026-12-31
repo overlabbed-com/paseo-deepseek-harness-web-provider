@@ -5,7 +5,6 @@ import {
   existsSync,
   readFileSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import {
   mkdir,
@@ -37,6 +36,7 @@ import {
   type ExecFileLike,
   type FetchLike,
 } from "./dsh-feed.js";
+import { isRegularFileIgnoringAsar } from "./asar-fs.js";
 import { launcherCommand } from "./launcher.js";
 
 export const DEFAULT_APP_BUNDLE = "/Applications/DeepSeek Harness.app";
@@ -73,20 +73,16 @@ export type ManagedRuntime =
 
 /** True when the bundle carries the two files the launcher requires. */
 export function isValidAppBundle(bundlePath: string): boolean {
-  try {
-    if (!statSync(join(bundlePath, "Contents", "Info.plist")).isFile()) return false;
-    return statSync(join(bundlePath, "Contents", "Resources", "app.asar")).isFile();
-  } catch {
-    return false;
-  }
+  return (
+    isRegularFileIgnoringAsar(join(bundlePath, "Contents", "Info.plist")) &&
+    isRegularFileIgnoringAsar(join(bundlePath, "Contents", "Resources", "app.asar"))
+  );
 }
 
 export function bundleHasAsar(bundlePath: string): boolean {
-  try {
-    return statSync(join(bundlePath, "Contents", "Resources", "app.asar")).isFile();
-  } catch {
-    return false;
-  }
+  return isRegularFileIgnoringAsar(
+    join(bundlePath, "Contents", "Resources", "app.asar"),
+  );
 }
 
 /** Validate the pointer named `pointer` (default `current`) against the store. */
@@ -336,9 +332,8 @@ export function validateArchiveEntries(entries: readonly string[]): void {
   }
 }
 
-async function requireRegularFile(path: string, label: string): Promise<void> {
-  const info = await stat(path).catch(() => undefined);
-  if (info === undefined || !info.isFile()) throw new Error(`missing ${label}`);
+function requireRegularFile(path: string, label: string): void {
+  if (!isRegularFileIgnoringAsar(path)) throw new Error(`missing ${label}`);
 }
 
 async function validateExtractedBundle(
@@ -351,8 +346,8 @@ async function validateExtractedBundle(
   if (info === undefined || !info.isDirectory()) {
     throw new Error(`missing ${APP_NAME} directory`);
   }
-  await requireRegularFile(join(bundlePath, "Contents", "Info.plist"), "Contents/Info.plist");
-  await requireRegularFile(
+  requireRegularFile(join(bundlePath, "Contents", "Info.plist"), "Contents/Info.plist");
+  requireRegularFile(
     join(bundlePath, "Contents", "Resources", "app.asar"),
     "Contents/Resources/app.asar",
   );
