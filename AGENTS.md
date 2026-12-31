@@ -39,6 +39,9 @@ before you ask for review.
    the recent archived changes under `openspec/changes/archive/`.
 2. Write the change first, under `openspec/changes/<short-slug>/`:
    `proposal.md`, `design.md`, `specs/<capability>/spec.md` and `tasks.md`.
+   For a new capability, include a real `## Purpose` section in its delta
+   `spec.md`; `openspec archive` writes a placeholder Purpose otherwise, and
+   `npm run test:openspec` fails until the durable spec replaces it.
 3. Implement the change and mark each finished task `[x]` in `tasks.md`.
 4. Run `npm run test:openspec` and the other checks the change touches.
 5. Archive the change with `npx openspec archive <slug> --yes` when CI
