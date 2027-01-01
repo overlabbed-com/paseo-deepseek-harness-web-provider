@@ -19,8 +19,8 @@ side is this document.
 | provider → DSH | the provider calls out | 41 wire routes, 27 observed event labels | DSH's descriptor table + the internal gateway events |
 | provider → Paseo | the provider pushes back | events and frames | this provider |
 
-The current contract was measured against Paseo 0.23.2 / `@getpaseo/plugin`
-0.23.2 and DSH 0.4.1-alpha.1. The latest DSH snapshot and diff report are
+The current contract was measured against Paseo 0.23.3 / `@getpaseo/plugin`
+0.23.3 and DSH 0.4.1-alpha.1. The latest DSH snapshot and diff report are
 `surface/surface-0.4.1-alpha.1.json` and
 `surface/report-0.4.1-alpha.1.md`.
 
@@ -81,7 +81,7 @@ the field named. The declaration and its conformance tests live in
 
 ### Paseo plugin SDK seams around the verbs
 
-The 13 provider inputs did not change in Paseo 0.23.2. The provider now uses the
+The 13 provider inputs did not change in Paseo 0.23.3. The provider now uses the
 newer surrounding seams too:
 
 - **Provider instances** (`server/internal/instances.ts`) — three settings on a
