@@ -308,3 +308,40 @@ describe("DSH 0.4.0-alpha.1 workspace/follow frame contracts", () => {
     expect(issues.join("; ")).toContain("archivedSessionIds");
   });
 });
+
+describe("DSH 0.4.1-alpha.2 workspace/follow baseline capabilities", () => {
+  it.each([true, false])(
+    "accepts a baseline with capabilities.sessionDelete %s and parses archivedSessionIds",
+    (sessionDelete) => {
+      const baseline = {
+        type: "baseline",
+        value: {
+          items: [],
+          environments: [],
+          archivedSessionIds: ["session-archived"],
+          pinnedSessionIds: [],
+          capabilities: { sessionDelete },
+        },
+      };
+      expect(frameIssues(WORKSPACE_BASELINE_FRAME, baseline)).toEqual([]);
+      const parsed = WORKSPACE_BASELINE_FRAME.parse(baseline) as {
+        value: { archivedSessionIds: string[]; capabilities?: { sessionDelete?: boolean } };
+      };
+      expect(parsed.value.archivedSessionIds).toEqual(["session-archived"]);
+      expect(parsed.value.capabilities?.sessionDelete).toBe(sessionDelete);
+    },
+  );
+
+  it("keeps capabilities optional so a 0.4.1-alpha.1 baseline still parses", () => {
+    const baseline = {
+      type: "baseline",
+      value: { archivedSessionIds: ["session-archived"] },
+    };
+    expect(frameIssues(WORKSPACE_BASELINE_FRAME, baseline)).toEqual([]);
+    const parsed = WORKSPACE_BASELINE_FRAME.parse(baseline) as {
+      value: { archivedSessionIds: string[]; capabilities?: unknown };
+    };
+    expect(parsed.value.archivedSessionIds).toEqual(["session-archived"]);
+    expect(parsed.value.capabilities).toBeUndefined();
+  });
+});

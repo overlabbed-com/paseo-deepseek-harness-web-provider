@@ -15,7 +15,7 @@ with or endorsed by DeepSeek.
 - [Paseo](https://paseo.sh) `>= 0.23.3` (desktop, CLI, or Docker daemon)
 - The DeepSeek Harness CLI (`dsh`) on the daemon machine's PATH, with a DSH
   home (`~/.dsh`) and at least the `web` profile materialized. Tested against
-  DSH 0.4.1-alpha.1; the provider-owned runtime updates through the official
+  DSH 0.4.1-alpha.2; the provider-owned runtime updates through the official
   release feed.
 
 The provider boots its own `dsh web` host as a daemon subprocess — it does not

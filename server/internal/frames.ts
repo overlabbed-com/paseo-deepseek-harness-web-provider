@@ -173,10 +173,16 @@ export const MANAGER_EMIT_FRAME = z.looseObject({
 /**
  * The workspace/follow baseline (provider.ts:1205-1214) — the only honest source
  * of the archive set the session picker filters on, measured live 2026-11-17.
+ * DSH 0.4.1-alpha.2 adds `value.capabilities.sessionDelete` to both result
+ * variants. The provider reads only `archivedSessionIds`, so `capabilities`
+ * stays optional and loose for older and newer hosts.
  */
 export const WORKSPACE_BASELINE_FRAME = z.looseObject({
   type: z.literal("baseline"),
-  value: z.looseObject({ archivedSessionIds: z.array(z.string()) }),
+  value: z.looseObject({
+    archivedSessionIds: z.array(z.string()),
+    capabilities: z.looseObject({ sessionDelete: z.boolean() }).optional(),
+  }),
 });
 
 /**
