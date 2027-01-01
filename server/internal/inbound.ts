@@ -317,11 +317,11 @@ export function assertInbound<T extends { type: string }>(input: T): void {
  * renames a verb or a field arrives as a line at host start instead of as a
  * half-working feature. Bump it when the union below is re-measured.
  */
-export const INBOUND_CONTRACT_PLUGIN_VERSION = "0.23.2";
+export const INBOUND_CONTRACT_PLUGIN_VERSION = "0.23.3";
 
 /**
  * The verbs Paseo's OWN ProviderInput union declares, restated because a union
- * has no runtime. Measured against the installed 0.23.2
+ * has no runtime. Measured against the installed 0.23.3
  * (node_modules/@getpaseo/plugin/dist/server/provider.d.ts).
  *
  * This list cannot drift silently in either direction. `satisfies` refuses a

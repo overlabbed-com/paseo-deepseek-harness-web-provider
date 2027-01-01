@@ -90,7 +90,7 @@ async function connect(env: Record<string, string> = {}) {
   return { provider, connection, events, cwd, wait, send, open };
 }
 
-describe("Paseo 0.23.2 provider seams", () => {
+describe("Paseo 0.23.3 provider seams", () => {
   it("registers the instance hooks and their settings fields", () => {
     const provider = createDshWebProvider();
     expect(provider.command).toHaveLength(1);

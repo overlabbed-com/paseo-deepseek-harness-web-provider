@@ -12,7 +12,7 @@ with or endorsed by DeepSeek.
 
 ## Requirements
 
-- [Paseo](https://paseo.sh) `>= 0.23.2` (desktop, CLI, or Docker daemon)
+- [Paseo](https://paseo.sh) `>= 0.23.3` (desktop, CLI, or Docker daemon)
 - The DeepSeek Harness CLI (`dsh`) on the daemon machine's PATH, with a DSH
   home (`~/.dsh`) and at least the `web` profile materialized. Tested against
   DSH 0.4.1-alpha.1; the provider-owned runtime updates through the official
@@ -81,7 +81,7 @@ Runtime files live under
 `~/.paseo/plugin-data/dsh-web-provider/runtimes/`, never inside
 `/Applications/DeepSeek Harness.app` or DSH's own runtime cache):
 
-Paseo 0.23.2 supplies this directory to the plugin as its explicit plugin data
+Paseo 0.23.3 supplies this directory to the plugin as its explicit plugin data
 directory; the provider uses that value for the runtime store, usage logs,
 served-commit file and stable launcher. It passes the value to host and
 version-probe launches as `DSH_WEB_PLUGIN_DATA_DIR`; the tracked launcher
@@ -173,7 +173,7 @@ runtime store.
 
 ## Provider instances
 
-Paseo 0.23.2 lets you configure a provider as more than one named instance.
+Paseo 0.23.3 lets you configure a provider as more than one named instance.
 Each DSH instance can point at a different DSH home or default profile:
 
 | Setting | Default | Meaning |

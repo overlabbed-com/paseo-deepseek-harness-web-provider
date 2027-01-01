@@ -253,7 +253,7 @@ describe("inboundContractReport: the contract the provider asserts at boot (PC-1
     expect(report.level).toBe("info");
     expect(report.line).toBe(
       "[dsh-web] inbound contract: 31 verbs — 13 declared by @getpaseo/plugin, " +
-        "18 provider-owned; written against @getpaseo/plugin 0.23.2",
+        "18 provider-owned; written against @getpaseo/plugin 0.23.3",
     );
     expect(report.line.split("\n")).toHaveLength(1);
     // The same numbers the declarations carry, so the literal above cannot be
