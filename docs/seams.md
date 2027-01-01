@@ -20,9 +20,9 @@ side is this document.
 | provider → Paseo | the provider pushes back | events and frames | this provider |
 
 The current contract was measured against Paseo 0.23.3 / `@getpaseo/plugin`
-0.23.3 and DSH 0.4.1-alpha.1. The latest DSH snapshot and diff report are
-`surface/surface-0.4.1-alpha.1.json` and
-`surface/report-0.4.1-alpha.1.md`.
+0.23.3 and DSH 0.4.1-alpha.2. The latest DSH snapshot and diff report are
+`surface/surface-0.4.1-alpha.2.json` and
+`surface/report-0.4.1-alpha.2.md`.
 
 ## Surface 1 — the 31 verbs Paseo sends
 
@@ -185,6 +185,22 @@ so the 41-route count is unchanged. The changed seams are handled here:
 The seam scanner now allows a hyphen in the first path segment, so
 `agent-preset/selected` and `user-questions/request` appear in the inventory
 instead of being dropped by the identifier shape.
+
+DSH 0.4.1-alpha.2 adoption (captured by
+`surface/surface-0.4.1-alpha.2.json` and `surface/report-0.4.1-alpha.2.md`
+against the 0.4.1-alpha.1 baseline): the surface has 54 packages, 337 methods,
+469 parameters and 39 events, with endpoints +2 / −0 / ~1. No route is added or
+removed from the inventory, so `provider-seams.json` stays at 41 methods, 27
+events and 29 references.
+
+- `workspace/follow` is the only breaking provider seam: both result variants
+  add a required `value.capabilities.sessionDelete` boolean and extend the
+  `value` required list. The provider still reads only `archivedSessionIds`
+  from the baseline frame; `WORKSPACE_BASELINE_FRAME` accepts `capabilities` as
+  optional loose metadata and requires no production runtime change.
+- `workspace/deleteSession` and `workspaceFiles/writeBytes` are new endpoints
+  with no Paseo consumer. The provider deliberately does not adopt them, and
+  neither appears in `provider-seams.json` or the provider call sites.
 
 ### One seam is a deliberate fallback
 

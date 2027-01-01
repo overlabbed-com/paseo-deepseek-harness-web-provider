@@ -103,9 +103,10 @@ const CAPABILITIES = [
  * attachment-read, open-path, pin, reorder, workspace-rename or session-delete
  * request, so no honest wire call exists for:
  *
- * - workspaceFiles/changes|list|read|readBytes|search|stat
+ * - workspaceFiles/changes|list|read|readBytes|writeBytes|search|stat
  *   (dsh-api-workspace-files lib/typert.host.js:187-535) — Paseo's file panel
  *   reads its own filesystem; the plugin contract has no browse channel.
+ *   DSH 0.4.1-alpha.2 adds writeBytes; no Paseo request carries a file write.
  * - fileReferences/list (dsh-api-session-controller lib/typert.host.js:1870) —
  *   `@`-mention completion; no input carries a mention query.
  * - directoryPicker/list|pick|createDirectory (dsh-api-workspace-controller
@@ -118,7 +119,10 @@ const CAPABILITIES = [
  * - workspace/pinSession|unpinSession (lib/typert.host.js:537,633),
  *   workspace/insertBefore|insertSessionBefore (473,505), workspace/rename (569),
  *   workspace/delete (408) — session-organization writes with no input type;
- *   Paseo cannot even send the refusal case.
+ *   Paseo cannot even send the refusal case. DSH 0.4.1-alpha.2 adds
+ *   workspace/deleteSession; Paseo still has no session-delete request, so it
+ *   stays unadopted along with the workspace/follow capabilities.sessionDelete
+ *   capability flag.
  *
  * workspace/archiveSession|unarchiveSession are already mapped (PC-06/07, PR
  * #16) and are not touched here.
