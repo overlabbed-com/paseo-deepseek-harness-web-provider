@@ -270,10 +270,20 @@ The provider identifier is `dsh-web`; the plugin identifier is
 
 This repository accepts maintenance pull requests from the cluster's OpenHands
 software factory. The factory picks up labeled issues and works on a
-`factory/issue-<number>` branch. Each ready pull request must carry an OpenSpec
-change and pass the `test`, `mutation`, `openspec` and `factory-methodology`
-checks. The `openhands-review` label tracks review, and a watchdog merges the
-pull request only when the checks pass on the exact head commit.
+`factory/issue-<number>` branch. Factory pull requests are authored by
+`tmt-homelab-factory[bot]`. Verify the author of a pull request with:
+
+```bash
+gh pr view <number> --json author
+```
+
+Each ready pull request must carry an OpenSpec change and pass the `test`,
+`mutation`, `openspec` and `factory-methodology` checks. The reviewer and the
+pull request author share the same bot account, so the reviewer posts a
+`COMMENT` review with its verdict instead of approving its own pull request.
+The exact-head review statuses and CI remain the merge gate. The
+`openhands-review` label tracks review, and a watchdog merges the pull request
+only when the checks pass on the exact head commit.
 
 Factory agents and human contributors follow [AGENTS.md](AGENTS.md) for the
 OpenSpec workflow, the allowed commands and the rules for a factory run. The
